@@ -52,10 +52,12 @@
 # opens read-only: the server starts, /health answers, and no save is written.
 #
 # Names, links and mounts:
-# - Every expansion of a value is quoted, so a WORLD with spaces, or one that begins with a dash, is one word
-#   wherever it is used (the one expansion that is split on purpose is the fixed list of setting names).
-# - This script's own variables all begin `coo_`: it assigns to them, and an assignment to a name that came in
-#   with the environment would change that variable for the command too. The folder is always an absolute path, so neither `mkdir` nor `find` can take it for an option, and the
+# - Every expansion that is a word of a command is quoted, so a WORLD with spaces, or one that begins with a dash,
+#   is one word wherever it is used (an assignment needs no quotes; the one expansion that is split on purpose is
+#   the fixed list of setting names).
+# - This script assigns only to variables that begin `coo_`: an assignment to a name that came in with the
+#   environment would change that variable for the command too. (What the shell keeps by itself, PWD for one, is
+#   the shell's.) The folder is always an absolute path, so neither `mkdir` nor `find` can take it for an option, and the
 #   names `find` hands to `chown` and `chmod` all begin with it.
 # - `find` does not follow symbolic links (no -L, no -H), and `chown -h` changes a link itself, never what it points
 #   to. So a link inside the world folder to something outside it gives nothing outside away. Modes are changed on
@@ -112,7 +114,7 @@ fi
 # A question to coo-world-folder.mjs about the server's settings ($1: --world or --database; then the command's
 # words), asked as the user the command will run as. That process gets PATH as its whole environment, and on its
 # standard input the settings that decide the answer, each only if it is set (an empty one as empty), as
-# `NAME=value` records that end in a NUL byte: WORLD, DB_URI, the variables dotenv-flow reads, and one name
+# `NAME=value` records that end in a NUL byte, and an `end` record after the last: WORLD, DB_URI, the variables dotenv-flow reads, and one name
 # dotenv-flow trips over (it calls `process.env.hasOwnProperty`, so a variable of that name changes what it does,
 # for the server and so for this). On standard input, not as words of the command: DB_URI may hold a password, and
 # a process's words can be read by others. Nothing else of the environment: what the rest could make node load
@@ -129,9 +131,12 @@ settings() {
   for coo_name in $coo_settings; do
     if eval "[ -n \"\${$coo_name+set}\" ]"; then
       eval "coo_value=\$$coo_name"
-      printf '%s=%s\0' "$coo_name" "$coo_value"
+      printf '%s=%s\0' "$coo_name" "$coo_value" || return 1
     fi
   done
+  # the end record, written only when every record before it was: the helper takes nothing without it (a writer
+  # that stopped half-way, or before its first record, must not look like a container with no settings)
+  printf 'end\0'
 }
 ask() {
   coo_question="$1"

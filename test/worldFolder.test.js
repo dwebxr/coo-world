@@ -11,6 +11,7 @@ import { spawnSync } from 'node:child_process'
 import { fileURLToPath } from 'node:url'
 import {
   CODE_FOLDERS,
+  SETTINGS_END,
   SETTING_NAMES,
   SHARED_FOLDERS,
   SYSTEM_TREES,
@@ -349,12 +350,15 @@ test('world folder: the CLI answers --folder, --world and --database', posixOnly
   try {
     // (the answer is on descriptor 3; `stdout` here is that answer, and what the process wrote to its real stdout
     // must be nothing unless a test says otherwise)
+    // (--world and --database take nothing without the end record on standard input; here that is all they get
+    // there, and the settings are in the environment)
     const run = (args, env = {}) =>
       spawnSync(process.execPath, [cli, ...args], {
         encoding: 'utf8',
         cwd,
         env: { PATH: process.env.PATH, ...env },
-        stdio: ['ignore', 'pipe', 'pipe', 'pipe'],
+        input: 'end\0',
+        stdio: ['pipe', 'pipe', 'pipe', 'pipe'],
       })
     const call = (args, env = {}) => {
       const out = run(args, env)
@@ -421,6 +425,7 @@ test('world folder: the CLI answers --folder, --world and --database', posixOnly
       encoding: 'utf8',
       cwd,
       env: { PATH: process.env.PATH, WORLD: 'world' },
+      input: 'end\0',
     })
     assert.deepEqual([closed.status, closed.stdout], [2, ''])
     assert.match(closed.stderr, /^\[entrypoint\] could not write the answer to descriptor 3 /)
@@ -438,23 +443,34 @@ test('world folder: the CLI answers --folder, --world and --database', posixOnly
       assert.equal(out.stdout, '', `stdout of ${JSON.stringify(args)}`)
       return [out.status, out.output[3], out.stderr]
     }
-    assert.deepEqual(fed(['--world'], ''), [0, 'from-file', ''], 'nothing handed over: the .env file')
-    assert.deepEqual(fed(['--world'], 'WORLD=handed over\0'), [0, 'handed over', ''])
-    assert.deepEqual(fed(['--world'], 'WORLD=a=b\nc\0NODE_ENV=production\0'), [0, 'a=b\nc', ''])
-    assert.deepEqual(fed(['--world'], 'WORLD=\0'), [3, '', ''], 'an empty WORLD wins over the file, and is no WORLD')
-    assert.deepEqual(fed(['--world'], 'NODE_ENV=production\0'), [0, 'from-production', ''])
-    assert.deepEqual(fed(['--world'], `DOTENV_FLOW_PATH=${elsewhere}\0`), [0, 'from-elsewhere', ''])
-    assert.deepEqual(fed(['--database'], 'DB_URI=\0'), [0, 'sqlite\n', ''])
-    assert.deepEqual(fed(['--database'], 'DB_URI=postgresql://u:p@h/d\0WORLD=w\0'), [0, 'postgres\n', ''])
+    assert.deepEqual(fed(['--world'], 'end\0'), [0, 'from-file', ''], 'no setting handed over: the .env file')
+    assert.deepEqual(fed(['--world'], 'WORLD=handed over\0end\0'), [0, 'handed over', ''])
+    assert.deepEqual(fed(['--world'], 'WORLD=a=b\nc\0NODE_ENV=production\0end\0'), [0, 'a=b\nc', ''])
+    assert.deepEqual(fed(['--world'], 'WORLD=\0end\0'), [3, '', ''], 'an empty WORLD wins over the file: no WORLD')
+    assert.deepEqual(fed(['--world'], 'NODE_ENV=production\0end\0'), [0, 'from-production', ''])
+    assert.deepEqual(fed(['--world'], `DOTENV_FLOW_PATH=${elsewhere}\0end\0`), [0, 'from-elsewhere', ''])
+    assert.deepEqual(fed(['--database'], 'DB_URI=\0end\0'), [0, 'sqlite\n', ''])
+    assert.deepEqual(fed(['--database'], 'DB_URI=postgresql://u:p@h/d\0WORLD=w\0end\0'), [0, 'postgres\n', ''])
     // a variable named hasOwnProperty: dotenv-flow then loads no file (the server's too), so the file's WORLD is none
-    assert.deepEqual(fed(['--world'], 'hasOwnProperty=x\0'), [3, '', ''])
-    // anything that is not one of the settings, or not a record, is an error: nothing is answered
-    for (const input of ['NODE_OPTIONS=--require=/x\0', 'WORLD=w', 'WORLD\0', 'WORLD=a\0WORLD=b\0', '=x\0', '\0']) {
+    assert.deepEqual(fed(['--world'], 'hasOwnProperty=x\0end\0'), [3, '', ''])
+    // Without the end record nothing is answered, whatever came before it: a writer that stopped before its first
+    // record (nothing at all) must not look like a container with no settings, which is exit 3
+    for (const input of ['', 'WORLD=w\0', 'WORLD=w', 'WORLD=w\0en']) {
+      const [status, answer, stderr] = fed(['--world'], input)
+      assert.deepEqual([status, answer], [2, ''], JSON.stringify(input))
+      assert.equal(
+        stderr,
+        '[entrypoint] could not take the settings from standard input: the settings on standard input are not complete: they do not end with the end record\n'
+      )
+      assert.equal(fed(['--database'], input)[0], 2)
+    }
+    // anything that is not one of the settings, or not a record, is an error too
+    for (const input of ['NODE_OPTIONS=--require=/x\0end\0', 'WORLD\0end\0', 'WORLD=a\0WORLD=b\0end\0', '=x\0end\0']) {
       const [status, answer, stderr] = fed(['--world'], input)
       assert.deepEqual([status, answer], [2, ''], JSON.stringify(input))
       assert.match(stderr, /^\[entrypoint\] could not take the settings from standard input: /)
     }
-    // (--folder takes nothing from standard input)
+    // (--folder takes nothing from standard input, and asks for nothing there)
     assert.deepEqual(fed(['--folder'], 'WORLD=world\0'), [1, '', '[entrypoint] refused: WORLD="" names no folder\n'])
 
     // --database: what the server would open
@@ -523,24 +539,45 @@ test('world folder: the database the entrypoint expects is the one the server op
 })
 
 test('world folder: the settings records the entrypoint hands over', () => {
-  assert.deepEqual(parseSettings(''), [])
-  assert.deepEqual(parseSettings('WORLD=world\0DB_URI=\0'), [
+  assert.equal(SETTINGS_END, 'end')
+  assert.deepEqual(parseSettings('end\0'), [])
+  assert.deepEqual(parseSettings('WORLD=world\0DB_URI=\0end\0'), [
     ['WORLD', 'world'],
     ['DB_URI', ''],
   ])
   // a value is everything after the first `=`, line breaks and further `=` included
-  assert.deepEqual(parseSettings('DOTENV_FLOW_PATTERN=a=b\n=c\0'), [['DOTENV_FLOW_PATTERN', 'a=b\n=c']])
-  for (const name of SETTING_NAMES) assert.deepEqual(parseSettings(`${name}=x\0`), [[name, 'x']])
+  assert.deepEqual(parseSettings('DOTENV_FLOW_PATTERN=a=b\n=c\0end\0'), [['DOTENV_FLOW_PATTERN', 'a=b\n=c']])
+  // (a value that is the end record's word is a value)
+  assert.deepEqual(parseSettings('WORLD=end\0end\0'), [['WORLD', 'end']])
+  for (const name of SETTING_NAMES) assert.deepEqual(parseSettings(`${name}=x\0end\0`), [[name, 'x']])
+  const incomplete = /are not complete: they do not end with the end record/
   for (const [text, why] of [
-    ['WORLD=world', /do not end in a NUL character/],
-    ['WORLD\0', /hold "WORLD", which is not one of them/],
-    ['world=x\0', /hold "world", which is not one of them/],
-    ['NODE_OPTIONS=x\0', /hold "NODE_OPTIONS", which is not one of them/],
-    ['=x\0', /hold "", which is not one of them/],
-    ['\0', /hold "", which is not one of them/],
-    ['WORLD=a\0WORLD=b\0', /hold WORLD twice/],
-    ['__proto__=x\0', /hold "__proto__", which is not one of them/],
+    // a writer that stopped: before its first record, after a whole one, within one, within the end record
+    ['', incomplete],
+    ['WORLD=world\0', incomplete],
+    ['WORLD=world\0DB_U', incomplete],
+    ['WORLD=world\0en', incomplete],
+    ['WORLD=world\0end', incomplete],
+    ['end', incomplete],
+    ['end\0end', incomplete],
+    ['end\0\0', incomplete],
+    // records that are none
+    ['WORLD\0end\0', /record 1 of the settings on standard input has no `=`/],
+    ['WORLD=w\0end\0end\0', /record 2 of the settings on standard input has no `=`/],
+    ['\0end\0', /record 1 of the settings on standard input has no `=`/],
+    ['world=x\0end\0', /record 1 .* has a name that is not one of the settings/],
+    ['NODE_OPTIONS=x\0end\0', /record 1 .* has a name that is not one of the settings/],
+    ['=x\0end\0', /record 1 .* has a name that is not one of the settings/],
+    ['__proto__=x\0end\0', /record 1 .* has a name that is not one of the settings/],
+    ['WORLD=a\0WORLD=b\0end\0', /hold WORLD twice/],
   ]) {
     assert.throws(() => parseSettings(text), why, JSON.stringify(text))
+  }
+  // no message repeats what a record held: a record that is all "name" may be a password put in the wrong place
+  for (const text of ['postgres://world:the-password@db/world\0end\0', 'postgres://w:the-password@db/w?a=b\0end\0']) {
+    assert.throws(
+      () => parseSettings(text),
+      err => !err.message.includes('the-password') && !err.message.includes('postgres')
+    )
   }
 })

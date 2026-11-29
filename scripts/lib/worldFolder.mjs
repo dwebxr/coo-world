@@ -29,8 +29,9 @@
 // NOT atomic: the decision, the `mkdir`, the walk that changes owners and modes, and the server's own use of the
 // path are separate steps, and something that wrote the world's file system between them (a link swapped into a
 // component) could change what they reach. The entrypoint decides a second time after its `mkdir`; beyond that, the
-// guard is that nothing else runs in the container before the server, and that on a Fly volume attached to one
-// machine nothing else writes the volume at that moment.
+// guard is that nothing else in the container writes the world before the server does (the entrypoint's own
+// questions about the settings and the image's health check run, and write nothing there), and that on a Fly
+// volume attached to one machine nothing else writes the volume at that moment.
 import nodeFs from 'node:fs'
 import path from 'node:path'
 
@@ -185,6 +186,8 @@ export function databaseKind(env) {
  * so an environment variable of that name changes what it does, for the server and so for the helper).
  * scripts/coo-entrypoint.sh has the same list (`coo_settings`); test/entrypoint.test.js holds the three together.
  */
+// the record that ends them
+export const SETTINGS_END = 'end'
 export const SETTING_NAMES = [
   'WORLD',
   'DB_URI',
@@ -200,22 +203,29 @@ export const SETTING_NAMES = [
 ]
 
 /**
- * The records of `text` (`NAME=value`, each ended by a NUL character) as [name, value] pairs. Throws for a record
- * that is not of that form, for a name that is not one of SETTING_NAMES, and for a name given twice.
+ * The records of `text` as [name, value] pairs: `NAME=value` records, each ended by a NUL character, and after the
+ * last of them the record `end`, which the entrypoint writes only when it has written all the others. Throws when
+ * that end record is missing (an empty text included: a writer that failed before its first record must not look
+ * like "no settings"), for a record that is not of that form, for a name that is not one of SETTING_NAMES, and for
+ * a name given twice. No message repeats what a record holds: a value may be a password, and a record without `=`
+ * is all "name".
  */
 export function parseSettings(text) {
-  if (text === '') return []
-  if (!text.endsWith('\0')) throw new Error('the settings on standard input do not end in a NUL character')
+  const records = text.split('\0')
+  if (records.pop() !== '' || records.pop() !== SETTINGS_END) {
+    throw new Error('the settings on standard input are not complete: they do not end with the end record')
+  }
   const pairs = []
-  for (const record of text.slice(0, -1).split('\0')) {
+  records.forEach((record, i) => {
     const at = record.indexOf('=')
-    const name = at === -1 ? record : record.slice(0, at)
-    if (at === -1 || !SETTING_NAMES.includes(name)) {
-      throw new Error(`the settings on standard input hold ${JSON.stringify(name)}, which is not one of them`)
+    if (at === -1) throw new Error(`record ${i + 1} of the settings on standard input has no \`=\``)
+    const name = record.slice(0, at)
+    if (!SETTING_NAMES.includes(name)) {
+      throw new Error(`record ${i + 1} of the settings on standard input has a name that is not one of the settings`)
     }
     if (pairs.some(([seen]) => seen === name)) throw new Error(`the settings on standard input hold ${name} twice`)
     pairs.push([name, record.slice(at + 1)])
-  }
+  })
   return pairs
 }
 

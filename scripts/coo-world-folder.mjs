@@ -29,11 +29,12 @@
 //   - in the same working directory (it does: neither changes it),
 //   - with the settings that decide the answer. The entrypoint gives this process PATH as its whole environment,
 //     and hands it those settings on STANDARD INPUT, as `NAME=value` records that each end in a NUL character, for
-//     the names of SETTING_NAMES (scripts/lib/worldFolder.mjs) that are set: they are put into this process's
-//     environment before dotenv-flow is loaded. Not as words of the command (DB_URI may hold a password), and
-//     nothing else of the container's environment, so that nothing it could make node load, NODE_OPTIONS for
-//     one, runs here: what such a module would do to the settings is not seen. Run by hand with an environment
-//     and nothing on standard input, it reads that environment,
+//     the names of SETTING_NAMES (scripts/lib/worldFolder.mjs) that are set, and the record `end` after the last:
+//     they are put into this process's environment before dotenv-flow is loaded, and without the end record
+//     nothing is answered (exit 2). Not as words of the command (DB_URI may hold a password), and nothing else of
+//     the container's environment, so that nothing it could make node load, NODE_OPTIONS for one, runs here: what
+//     such a module would do to the settings is not seen. Run by hand, it needs at least `printf 'end\0'` on
+//     standard input, and reads its own environment besides,
 //   - as the same user (the entrypoint runs these two questions as the user the command will run as, through
 //     su-exec when it was started as root: a .env file that user cannot read is not read here either),
 //   - and with the command's own arguments after `--` (dotenv-flow also reads options such as

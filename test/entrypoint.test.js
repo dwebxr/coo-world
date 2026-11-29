@@ -103,8 +103,16 @@ function sandbox() {
     // a question about the settings: its PATH is shown as `…`, and what it got on standard input is kept apart
     const raw = calls()
     const shown = raw.map(call => {
-      if (call[0] !== 'su-exec' || call[2] !== 'env' || call[6] !== '/app/scripts/coo-world-folder.mjs') return call
-      assert.deepEqual(call.slice(3, 6), ['-i', `PATH=${PATH}`, 'node'], JSON.stringify(call))
+      // (the helper in the command's own place, as the stand-in for su-exec tells a question from a command)
+      const isAsked =
+        call[0] === 'su-exec' &&
+        call[2] === 'env' &&
+        call[3] === '-i' &&
+        (call[4] ?? '').startsWith('PATH=') &&
+        call[5] === 'node' &&
+        call[6] === '/app/scripts/coo-world-folder.mjs'
+      if (!isAsked) return call
+      assert.equal(call[4], `PATH=${PATH}`)
       return [...call.slice(0, 4), '…', ...call.slice(5)]
     })
     const stdinFile = path.join(dir, 'stdin.jsonl')
@@ -116,8 +124,9 @@ function sandbox() {
           .split('\n')
           .map(line => JSON.parse(line))
           .map(text => {
-            assert.ok(text === '' || text.endsWith('\0'), 'each record ends in a NUL character')
-            return text === '' ? [] : text.slice(0, -1).split('\0')
+            // every record ends in a NUL character, and the last one is the end record
+            assert.ok(text.endsWith('end\0') && (text.length === 4 || text.at(-5) === '\0'), JSON.stringify(text))
+            return text.split('\0').slice(0, -2)
           })
     fs.rmSync(stdinFile, { force: true })
     const envFile2 = path.join(dir, 'env.json')
@@ -715,6 +724,90 @@ for (const shell of SHELLS) {
       assert.deepEqual(tripped.settings, [['hasOwnProperty=set by someone']])
       assert.deepEqual(tripped.calls, [ID, worldAsked(), ['su-exec', '1001:1001', ...COMMAND]])
       assert.equal(fs.existsSync(path.join(box.dir, 'never')), false)
+
+      // a command that only names the helper among its words, in the very form of a question but for its
+      // executable, is the command: recorded, not run, and shown as it was given
+      const lookAlike = ['env', '-i', 'PATH=/bin', 'echo', HELPER, '--world']
+      const named = box.run(shell, { world: worldFor(world), args: lookAlike })
+      assert.equal(named.status, 0, named.stderr)
+      assert.deepEqual(named.calls.at(-1), ['su-exec', '1001:1001', ...lookAlike])
+      assert.deepEqual(asked(named.calls), [
+        question('--world', lookAlike),
+        question('--world', lookAlike),
+        question('--database', lookAlike),
+      ])
+    } finally {
+      box.remove()
+    }
+  })
+
+  test(`the entrypoint (${shell}): settings that were not written to their end are no settings: the command is not run`, t => {
+    const reason = skipReason() ?? (available(shell) ? null : `${shell} is not installed`)
+    if (reason) return skipOrFail(t, reason)
+    const { box, reason: tmp } = usableBox()
+    if (tmp) return skipOrFail(t, tmp)
+    try {
+      const world = path.join(box.dir, 'world')
+      fs.mkdirSync(world)
+      // The script's writer with a printf that fails: at its first record, at a later one, and at the end record.
+      // (A copy of the script with `printf` replaced inside `settings` only; everything else is the script.)
+      const source = fs.readFileSync(script, 'utf8')
+      const from = source.indexOf('\nsettings() {\n')
+      const to = source.indexOf('\n}\n', from)
+      assert.ok(from > 0 && to > from)
+      const writer = source.slice(from, to)
+      assert.equal(writer.match(/printf /g).length, 2, 'one printf for the records, one for the end record')
+      for (const [failing, what] of [
+        ['printf() { return 1; }', 'every printf fails'],
+        // (the first record is lost and the later ones are not: an end record after it would make the rest look whole)
+        [
+          'coo_n=0; printf() { coo_n=$((coo_n + 1)); [ "$coo_n" -ne 1 ] && command printf "$@"; }',
+          'only the first fails',
+        ],
+        ['coo_n=0; printf() { coo_n=$((coo_n + 1)); [ "$coo_n" -lt 2 ] && command printf "$@"; }', 'the second fails'],
+        ['printf() { [ "$1" != "end\\0" ] && command printf "$@"; }', 'the end record fails'],
+      ]) {
+        const broken = path.join(box.dir, 'broken.sh')
+        fs.writeFileSync(
+          broken,
+          source.slice(0, from) +
+            writer.replace('\nsettings() {\n', `\nsettings() {\n  ${failing}\n`) +
+            source.slice(to)
+        )
+        for (const uid of [0, 2000]) {
+          const out = spawnSync(shell, [broken, ...COMMAND], {
+            encoding: 'utf8',
+            cwd: box.dir,
+            env: {
+              PATH: [path.join(box.dir, 'bin'), path.dirname(process.execPath), '/usr/bin', '/bin'].join(
+                path.delimiter
+              ),
+              STUB_DIR: box.dir,
+              STUB_UID: String(uid),
+              WORLD: worldFor(world),
+              NODE_ENV: 'production',
+            },
+            timeout: 30_000,
+          })
+          assert.equal(out.status, 1, `${what}, uid ${uid}: ${out.stderr}`)
+          assert.match(
+            out.stderr,
+            /\[entrypoint\] could not take the settings from standard input: the settings on standard input are not complete: they do not end with the end record\n\[entrypoint\] not starting: the server's WORLD could not be read \(exit code 2 of the reading; why: above\)\n$/,
+            what
+          )
+          const calls = fs
+            .readFileSync(path.join(box.dir, 'calls.jsonl'), 'utf8')
+            .trim()
+            .split('\n')
+            .map(line => JSON.parse(line))
+          fs.rmSync(path.join(box.dir, 'calls.jsonl'))
+          fs.rmSync(path.join(box.dir, 'stdin.jsonl'), { force: true })
+          assert.ok(
+            !calls.some(call => call.includes(COMMAND[0]) && !call.includes(HELPER)),
+            `${what}: the command ran`
+          )
+        }
+      }
     } finally {
       box.remove()
     }

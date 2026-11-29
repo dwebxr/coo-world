@@ -5,8 +5,9 @@
 // real node, with the image's path of coo-world-folder.mjs mapped to this checkout's.)
 //   id               only `id -u` is answered: STUB_UID (0 for the root branch)
 //   su-exec          `su-exec 1001:1001 test …` (the entrypoint's last checks) runs the real `test` as the test's
-//                    own user, which stands for 1001 here as it does for `find`, and `su-exec 1001:1001 node …`
-//                    (the settings, read as the server's user) runs that node command the same way; any other
+//                    own user, which stands for 1001 here as it does for `find`, and `su-exec 1001:1001 env -u
+//                    NODE_OPTIONS node …` (the settings, read as the server's user) runs that command the same way,
+//                    with the real `env`; any other
 //                    command is recorded and not run (it is the server)
 //   coo-test-command recorded
 //   chown            STUB_CHOWN 'apply' (the default): only `chown -h 1001:1001 <names…>` is accepted, and what it
@@ -51,9 +52,26 @@ switch (name) {
       process.exitCode = 2
     } else if (args[1] === 'test') {
       process.exitCode = run('test', args.slice(2))
-    } else if (args[1] === 'node') {
-      // (the `node` on the PATH: the test's wrapper, which finds coo-world-folder.mjs in the checkout)
-      process.exitCode = run('node', args.slice(2), [0, 1, 2, 3])
+    } else if (args.slice(1, 5).join(' ') === 'env -u NODE_OPTIONS node') {
+      // (the real `env`, and the `node` on the PATH: the test's wrapper, which finds coo-world-folder.mjs in the
+      // checkout. STUB_DOTENV_THEN: from the second `--world` question on, the `.env` file of the working directory
+      // holds this text instead, or is gone when it is empty: a WORLD that changes while the folder is prepared.)
+      const then = process.env.STUB_DOTENV_THEN
+      const worldQuestions = fs
+        .readFileSync(path.join(dir, 'calls.jsonl'), 'utf8')
+        .trim()
+        .split('\n')
+        .filter(line => JSON.parse(line).includes('--world')).length
+      if (then !== undefined && args.includes('--world') && worldQuestions > 1) {
+        if (then === '') fs.rmSync('.env', { force: true })
+        else fs.writeFileSync('.env', then)
+      }
+      process.exitCode = run('env', args.slice(2), [0, 1, 2, 3])
+    } else if (args[1] === 'node' || args[1] === 'env') {
+      process.stderr.write(
+        `su-exec stand-in: the settings are read with \`env -u NODE_OPTIONS node …\`, got ${JSON.stringify(args)}\n`
+      )
+      process.exitCode = 2
     }
     break
   case 'coo-test-command':

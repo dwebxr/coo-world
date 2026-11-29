@@ -18,7 +18,8 @@
 //    - any folder at or under a system tree (SYSTEM_TREES): node, the entrypoint itself, the shell, the libraries,
 //      the accounts. Handed to 1001, those could be replaced by the server, and the entrypoint runs as root;
 //    - /tmp itself: the owner of that shared, sticky folder may remove anyone's files in it;
-//    - a folder that exists but is not a folder, a link that leads nowhere, a path that cannot be looked at;
+//    - a folder that exists but is not a folder, a link that leads nowhere, a path that cannot be looked at, a
+//      path that resolves to a name that is not valid UTF-8 (the server could not name that folder either);
 //    - (a belt) a resolved folder whose realpath is not itself.
 //    Not refused, on purpose: folders BELOW /tmp (a throw-away world), and /data, /mnt, /media, /srv and anything else
 //    outside the trees above: a data volume mounted outside /app (`WORLD=../data` with a volume at /data) has to
@@ -64,8 +65,18 @@ const trimmed = folder => (folder.length > 1 && folder.endsWith('/') ? folder.sl
  * folder. `fs` is node:fs or a stand-in with lstatSync, realpathSync (its `native`, when it has one) and statSync.
  */
 export function resolveWorldFolder({ world, appRoot = APP_ROOT, fs = nodeFs }) {
-  // the system's realpath (a stand-in without one is asked its own)
-  const realpath = target => (fs.realpathSync.native ?? fs.realpathSync)(target)
+  // The system's realpath (a stand-in without one is asked its own), taken as bytes: a name that is not valid UTF-8
+  // would come back as text with U+FFFD in place of the bad bytes, which is another name, and may be the name of a
+  // folder that exists beside it. Such a path is not resolved at all (the error refuses the WORLD below).
+  const realpath = target => {
+    if (!fs.realpathSync.native) return fs.realpathSync(target)
+    const bytes = fs.realpathSync.native(target, { encoding: 'buffer' })
+    const text = bytes.toString('utf8')
+    if (!Buffer.from(text, 'utf8').equals(bytes)) {
+      throw Object.assign(new Error(`a name in what ${target} resolves to is not valid UTF-8`), { code: 'NOT_UTF8' })
+    }
+    return text
+  }
   const named = `WORLD=${JSON.stringify(world ?? '')}`
   if (typeof world !== 'string' || world === '') return { ok: false, reason: `${named} names no folder` }
   const joined = trimmed(path.join(`${appRoot}/`, world))
@@ -123,6 +134,7 @@ export function resolveWorldFolder({ world, appRoot = APP_ROOT, fs = nodeFs }) {
   try {
     real = realpath(existing)
   } catch (err) {
+    if (err?.code === 'NOT_UTF8') return refuse(joined, `${err.message}, and the server could not name that folder`)
     return refuse(joined, `${existing} is a link that leads nowhere, or through one (${err?.code ?? err})`)
   }
   // (path.join took every `..` and `.` out; looked at again, since the names are put after a resolved path)

@@ -160,19 +160,21 @@ function makeWorld(base, { own, other }) {
 }
 
 const names = (calls, stand) => calls.filter(call => call[0] === stand).map(call => call.slice(1))
-// Started as root, the entrypoint reads the server's settings as 1001:1001: `su-exec 1001:1001 node
-// /app/scripts/coo-world-folder.mjs --world|--database -- <the command>`. `asked` is those questions, in order;
-// `suExec` is everything else it ran through su-exec (its `test` checks, and the command).
+// Started as root, the entrypoint reads the server's settings as 1001:1001: `su-exec 1001:1001 env -u NODE_OPTIONS
+// node /app/scripts/coo-world-folder.mjs --world|--database -- <the command>`. `asked` is those questions, in
+// order, from the helper's path on; `suExec` is everything else it ran through su-exec (its `test` checks, and the
+// command).
 const HELPER = '/app/scripts/coo-world-folder.mjs'
-const isQuestion = args => args[0] === '1001:1001' && args[1] === 'node'
+const AS_SERVICE = ['1001:1001', 'env', '-u', 'NODE_OPTIONS', 'node']
+const isQuestion = args => AS_SERVICE.every((word, i) => args[i] === word)
 const suExec = calls => names(calls, 'su-exec').filter(args => !isQuestion(args))
 const asked = calls =>
   names(calls, 'su-exec')
     .filter(isQuestion)
-    .map(args => args.slice(2))
+    .map(args => args.slice(AS_SERVICE.length))
 const ID = ['id', '-u']
-const worldAsked = (command = COMMAND) => ['su-exec', '1001:1001', 'node', HELPER, '--world', '--', ...command]
-const databaseAsked = (command = COMMAND) => [HELPER, '--database', '--', ...command]
+const question = (which, command = COMMAND) => [HELPER, which, '--', ...command]
+const worldAsked = (command = COMMAND) => ['su-exec', ...AS_SERVICE, ...question('--world', command)]
 // what is asked, and nothing more, before a WORLD is refused: who this runs as and, as root, the WORLD as 1001:1001
 const beforeRefusal = uid => (uid === 0 ? [ID, worldAsked()] : [ID])
 // the two lines the root branch prints, and the checks it makes as 1001:1001 before it runs the command
@@ -594,14 +596,14 @@ for (const shell of SHELLS) {
     }
   })
 
-  test(`the entrypoint (${shell}): what the settings make node load runs for the server's user, not for root's decision`, t => {
+  test(`the entrypoint (${shell}): a module NODE_OPTIONS preloads is not run before the server, and a WORLD that changes stops the start`, t => {
     const reason = skipReason() ?? (available(shell) ? null : `${shell} is not installed`)
     if (reason) return skipOrFail(t, reason)
     const { box, reason: tmp } = usableBox()
     if (tmp) return skipOrFail(t, tmp)
     try {
-      // A module NODE_OPTIONS preloads into every node of the container. In the helper it writes to stdout, notes
-      // which question it was loaded for, and can change WORLD from the second reading on (PRELOAD_THEN).
+      // A module NODE_OPTIONS would preload into every node of the container. Loaded for the helper, it would write
+      // to stdout and note which question it was loaded for (and could start something that outlives the question).
       const preload = path.join(box.dir, 'preload.cjs')
       const seen = path.join(box.dir, 'preloaded')
       fs.writeFileSync(
@@ -611,8 +613,6 @@ for (const shell of SHELLS) {
           "if ((process.argv[1] ?? '').endsWith('coo-world-folder.mjs')) {",
           "  console.log('a line on stdout from a preloaded module')",
           `  fs.appendFileSync(${JSON.stringify(seen)}, process.argv[2] + '\\n')`,
-          `  const count = fs.readFileSync(${JSON.stringify(seen)}, 'utf8').split('\\n').filter(line => line === '--world').length`,
-          "  if (process.env.PRELOAD_THEN && process.argv[2] === '--world' && count > 1) process.env.WORLD = process.env.PRELOAD_THEN",
           '}',
           '',
         ].join('\n')
@@ -621,19 +621,32 @@ for (const shell of SHELLS) {
       fs.mkdirSync(world)
       fs.writeFileSync(path.join(world, 'db.sqlite'), 'x')
       const extra = { NODE_OPTIONS: `--require=${preload}` }
-      const out = box.run(shell, { world: worldFor(world), extra })
-      assert.equal(out.status, 0, out.stderr)
-      // what the module wrote to stdout is not part of an answer: the folder is the folder
-      assert.equal(out.stdout, lines(world, 0, 0))
-      assert.match(out.stderr, /a line on stdout from a preloaded module/)
-      assert.deepEqual(suExec(out.calls), [...checks(world, path.join(world, 'db.sqlite')), ['1001:1001', ...COMMAND]])
-      // it was loaded for the questions asked as 1001:1001, and not for the decision root makes (--folder, twice)
-      assert.deepEqual(fs.readFileSync(seen, 'utf8').trim().split('\n'), ['--world', '--world', '--database'])
+      for (const uid of [0, 2000]) {
+        const out = box.run(shell, { world: worldFor(world), uid, extra })
+        assert.equal(out.status, 0, out.stderr)
+        assert.equal(out.stdout, uid === 0 ? lines(world, 0, 0) : notRoot(2000, world))
+        assert.equal(out.stderr, '')
+        // not for the questions asked as the server's user, and not for the decision root makes
+        assert.equal(fs.existsSync(seen), false, 'the module was loaded for a question')
+      }
+      // (the module does what this test says when it is loaded: the check above is not vacuous)
+      const direct = spawnSync(process.execPath, [cli, '--folder'], {
+        encoding: 'utf8',
+        env: { PATH: process.env.PATH, WORLD: 'world', ...extra },
+        stdio: ['ignore', 'pipe', 'pipe', 'pipe'],
+      })
+      assert.deepEqual([direct.stdout, direct.output[3]], ['a line on stdout from a preloaded module\n', '/app/world'])
+      assert.equal(fs.readFileSync(seen, 'utf8'), '--folder\n')
 
-      // a WORLD that is another one once the folder was given: the command is not run
-      fs.rmSync(seen)
+      // A WORLD that is another one once the folder was given (here: the .env file changes between the two
+      // readings; in a container: a .env file 1001 can only read once the world is its own): the command is not run
+      const fromFile = `WORLD=${worldFor(world)}\n`
       const other = path.join(box.dir, 'other')
-      const changed = box.run(shell, { world: worldFor(world), extra: { ...extra, PRELOAD_THEN: worldFor(other) } })
+      const changed = box.run(shell, {
+        world: undefined,
+        dotenv: fromFile,
+        extra: { STUB_DOTENV_THEN: `WORLD=${worldFor(other)}\n` },
+      })
       assert.equal(changed.status, 1)
       assert.ok(
         changed.stderr.endsWith(
@@ -641,23 +654,18 @@ for (const shell of SHELLS) {
         ),
         changed.stderr
       )
+      assert.deepEqual(asked(changed.calls), [question('--world'), question('--world')])
       assert.deepEqual(suExec(changed.calls), [], 'neither a check nor the command')
       assert.equal(fs.existsSync(other), false, 'nothing is made for the other WORLD')
-      // ... and one that is gone by then
-      fs.rmSync(seen)
-      const gone = box.run(shell, { world: worldFor(world), extra: { ...extra, PRELOAD_THEN: '' } })
-      assert.equal(gone.status, 0, 'an empty PRELOAD_THEN changes nothing')
-      fs.rmSync(seen)
-      fs.writeFileSync(
-        preload,
-        fs
-          .readFileSync(preload, 'utf8')
-          .replace('process.env.WORLD = process.env.PRELOAD_THEN', 'delete process.env.WORLD')
-      )
-      const unset = box.run(shell, { world: worldFor(world), extra: { ...extra, PRELOAD_THEN: 'x' } })
-      assert.equal(unset.status, 1)
-      assert.match(unset.stderr, /not starting: the server's WORLD is not the same after /)
-      assert.deepEqual(suExec(unset.calls), [])
+      // ... one that is gone by then
+      const gone = box.run(shell, { world: undefined, dotenv: fromFile, extra: { STUB_DOTENV_THEN: '' } })
+      assert.equal(gone.status, 1)
+      assert.match(gone.stderr, /not starting: the server's WORLD is not the same after /)
+      assert.deepEqual(suExec(gone.calls), [])
+      // ... and one that is the same text again: started
+      const same = box.run(shell, { world: undefined, dotenv: fromFile, extra: { STUB_DOTENV_THEN: fromFile } })
+      assert.equal(same.status, 0, same.stderr)
+      assert.deepEqual(same.calls.at(-1), ['su-exec', '1001:1001', ...COMMAND])
     } finally {
       box.remove()
     }
@@ -690,7 +698,7 @@ for (const shell of SHELLS) {
         assert.deepEqual(suExec(out.calls), [...checks(world), ['1001:1001', ...COMMAND]])
         // (which database: asked as 1001:1001, like the WORLD)
         // (the WORLD twice: before the folder is prepared, and after it was given)
-        assert.deepEqual(asked(out.calls), [worldAsked().slice(3), worldAsked().slice(3), databaseAsked()])
+        assert.deepEqual(asked(out.calls), [question('--world'), question('--world'), question('--database')])
         const asOther = box.run(shell, { world: worldFor(world), uid: 2000, ...how })
         assert.equal(asOther.status, 0, asOther.stderr)
         assert.equal(asOther.stdout, notRoot(2000, world) + postgresLine(world, 'uid 2000'))
@@ -914,14 +922,20 @@ test('the Dockerfile runs this script as its entrypoint, as root, and the server
   assert.match(production, /\nCOPY --from=builder \/app\/scripts \.\/scripts\n/)
   const entrypoint = fs.readFileSync(script, 'utf8')
   assert.ok(
-    entrypoint.includes('{ try node /app/scripts/coo-world-folder.mjs --world -- "$@" 3>&1 1>&2; } && printf .')
+    entrypoint.includes(
+      '{ try env -u NODE_OPTIONS node /app/scripts/coo-world-folder.mjs --world -- "$@" 3>&1 1>&2; } && printf .'
+    )
   )
   assert.ok(
     entrypoint.includes(
       '{ env -i PATH="$PATH" WORLD="$world" node /app/scripts/coo-world-folder.mjs --folder 3>&1 1>&2; } && printf .'
     )
   )
-  assert.ok(entrypoint.includes('"$(try node /app/scripts/coo-world-folder.mjs --database -- "$@" 3>&1 1>&2)"'))
+  assert.ok(
+    entrypoint.includes(
+      '"$(try env -u NODE_OPTIONS node /app/scripts/coo-world-folder.mjs --database -- "$@" 3>&1 1>&2)"'
+    )
+  )
   // (every run of the helper is one of those three)
   assert.equal(entrypoint.match(/^[^#\n]*coo-world-folder\.mjs/gm).length, 3)
   // started as root, every `exec` of the command goes through su-exec: the two bare ones are behind a test of the uid

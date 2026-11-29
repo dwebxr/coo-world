@@ -279,6 +279,67 @@ test('world folder: a `..` in a link is followed as the kernel follows it, not s
   }
 })
 
+test(
+  'world folder: a path that resolves to a name that is not valid UTF-8 is refused, not taken for a look-alike',
+  posixOnly,
+  t => {
+    // The kernel's names are bytes. Read as text, a bad byte becomes U+FFFD, and the text is then the name of another
+    // folder, which may exist: the entrypoint would give that one away and the server would open the real one.
+    // First on a stand-in (every platform): the system's realpath answers with the bytes /data/w<ff>rld
+    const bytes = Buffer.concat([Buffer.from('/data/w'), Buffer.from([0xff]), Buffer.from('rld')])
+    assert.equal(bytes.toString('utf8'), '/data/w�rld')
+    const asked = []
+    const standIn = {
+      lstatSync: () => ({}),
+      statSync: () => ({ isDirectory: () => true }),
+      realpathSync: Object.assign(target => target, {
+        native: (target, options) => {
+          asked.push(options)
+          return target === '/app/world' ? bytes : Buffer.from(target)
+        },
+      }),
+    }
+    const refused = resolveWorldFolder({ world: 'world', appRoot: '/app', fs: standIn })
+    assert.equal(refused.ok, false)
+    assert.equal(
+      refused.reason,
+      'WORLD="world" resolves to /app/world: a name in what /app/world resolves to is not valid UTF-8, and the server could not name that folder'
+    )
+    assert.ok(asked.length > 0 && asked.every(options => options?.encoding === 'buffer'), 'asked for bytes, every time')
+    // (valid names of more than one byte per character are fine)
+    const fine = {
+      ...standIn,
+      realpathSync: Object.assign(target => target, { native: target => Buffer.from(target) }),
+    }
+    assert.equal(
+      resolveWorldFolder({ world: '../data/wörld-世界', appRoot: '/app', fs: fine }).folder,
+      '/data/wörld-世界'
+    )
+
+    // Then on a real file system, where one lets such a name be made (Linux does; macOS refuses the mkdir)
+    const base = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'coo-world-bytes-')))
+    try {
+      const app = path.join(base, 'app')
+      fs.mkdirSync(app)
+      const real = Buffer.concat([Buffer.from(`${base}/w`), Buffer.from([0xff]), Buffer.from('rld')])
+      try {
+        fs.mkdirSync(real)
+      } catch (err) {
+        if (process.env.CI && process.platform === 'linux') throw err
+        return t.diagnostic(`no folder with a name that is not UTF-8 can be made here (${err.code}): stand-in only`)
+      }
+      // the look-alike exists too, and is what a reading as text would name
+      fs.mkdirSync(real.toString('utf8'))
+      fs.symlinkSync(real, path.join(app, 'world'))
+      const onDisk = resolveWorldFolder({ world: 'world', appRoot: app })
+      assert.equal(onDisk.ok, false)
+      assert.match(onDisk.reason, /is not valid UTF-8, and the server could not name that folder$/)
+    } finally {
+      fs.rmSync(base, { recursive: true, force: true })
+    }
+  }
+)
+
 test('world folder: the CLI answers --folder, --world and --database', posixOnly, () => {
   const cli = path.join(root, 'scripts/coo-world-folder.mjs')
   // (an empty working directory of its own: --world and --database read the .env files there, as the server does)

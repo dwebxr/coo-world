@@ -3,10 +3,10 @@
 // the image; there is no option to change it. One of three questions, by the first argument:
 //
 //   --world [-- <the container's command…>]     the server's WORLD
-//     exit 0  its value on stdout, as it is, with nothing after it (no line break: a name may end in one)
+//     exit 0  its value on descriptor 3, as it is, with nothing after it (no line break: a name may end in one)
 //     exit 3  WORLD is not set (or empty), in the environment and in the .env files alike: nothing is printed. The
 //             server would stop with `[envs] WORLD not set`
-//   --database [-- <the container's command…>]  `sqlite` or `postgres` and a line break on stdout (exit 0): the
+//   --database [-- <the container's command…>]  `sqlite` or `postgres` and a line break on descriptor 3 (exit 0): the
 //                                               database the server would open (databaseKind in
 //                                               scripts/lib/worldFolder.mjs)
 //   --folder                                    the world folder the entrypoint may give to 1001:1001 for the WORLD
@@ -14,19 +14,21 @@
 //                                               entrypoint hands over what --world answered), decided by
 //                                               scripts/lib/worldFolder.mjs on the folder as the file system
 //                                               resolves it
-//     exit 0  the folder on stdout, as it is, with nothing after it
+//     exit 0  the folder on descriptor 3, as it is, with nothing after it
 //     exit 1  refused: `[entrypoint] refused: WORLD="…" resolves to <folder>: <why>` on stderr
 //   exit 2, for each: something went wrong in the answer itself (the error on stderr), or the arguments are not
 //   these.
-// THE ANSWER IS WRITTEN TO FILE DESCRIPTOR 3, not to stdout (the entrypoint calls this with `3>&1 1>&2`): whatever
-// else writes to stdout in this process (dotenv-flow's debug lines, a module that NODE_OPTIONS preloads) is then
-// not part of the answer. "On stdout" above is where the entrypoint's `$(...)` finds it.
+// THE ANSWER IS WRITTEN TO FILE DESCRIPTOR 3, not to stdout (the entrypoint calls this with `3>&1 1>&2`, so that
+// its `$(...)` takes the answer and stdout goes to stderr): whatever else writes to stdout in this process
+// (dotenv-flow's debug lines) is then not part of the answer. Called without a descriptor 3, it exits 2.
 //
 // --world and --database read the settings the way the server reads them: src/server/bootstrap.js imports
 // `dotenv-flow/config`, and so does this. What that module looks at is the same here as there, as long as the
 // entrypoint runs this
 //   - in the same working directory (it does: neither changes it),
-//   - with the same environment (NODE_ENV and the DOTENV_FLOW_* variables among it),
+//   - with the same environment (NODE_ENV and the DOTENV_FLOW_* variables among it), but for NODE_OPTIONS, which
+//     the entrypoint takes out: a module it would preload is not run here, so what such a module does to the
+//     settings is not seen,
 //   - as the same user (the entrypoint runs these two questions as the user the command will run as, through
 //     su-exec when it was started as root: a .env file that user cannot read is not read here either),
 //   - and with the command's own arguments after `--` (dotenv-flow also reads options such as
@@ -37,9 +39,10 @@
 // DOTENV_FLOW_PURGE_DOTENV asks it to forget what `.env` holds first; that is its decision here and there alike).
 // One thing is changed, in this process only: dotenv-flow is told to be silent (DOTENV_FLOW_SILENT: the server
 // prints the warning about missing or unreadable .env files itself).
-// What this cannot see is a setting that reaches the server some other way: Node's own `--env-file`, a wrapper that
-// sets or drops something before it starts the server. The entrypoint then prepares the folder of the WORLD read
-// here (or none), and the server, never root, runs on the one it was given.
+// What this cannot see is a setting that reaches the server some other way: Node's own `--env-file`, a preloaded
+// module, a wrapper that sets or drops something (WORLD, or DB_URI alone) before it starts the server. The
+// entrypoint then prepares the folder of the WORLD read here (or none) and checks the database named here, and the
+// server, never root, runs on the ones it was given.
 import { writeSync } from 'node:fs'
 import { databaseKind, resolveWorldFolder } from './lib/worldFolder.mjs'
 

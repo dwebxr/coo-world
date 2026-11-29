@@ -42,8 +42,8 @@
 //     process's words too). A command that only starts the server from inside (`sh -c "node build/index.js
 //     --dotenv-flow-path=…"`) hides such an option from here.
 // By dotenv-flow's own rules a value in the environment wins over a file's, an empty one too (unless
-// DOTENV_FLOW_PURGE_DOTENV or the option `--dotenv-flow-purge-dotenv` asks it to forget what `.env` holds first;
-// that is its decision here and there alike).
+// DOTENV_FLOW_PURGE_DOTENV or the option `--dotenv-flow-purge-dotenv=true` asks it to forget, before it merges
+// the files, an environment value that equals the one `.env` holds; that is its decision here and there alike).
 // One thing is changed, in this process only: dotenv-flow is told to be silent (DOTENV_FLOW_SILENT: the server
 // prints the warning about missing or unreadable .env files itself).
 // What this cannot see is a setting that reaches the server some other way: Node's own `--env-file`, a preloaded

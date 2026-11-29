@@ -118,6 +118,20 @@ export const ENV_TABLE = {
   AGENT_AVATAR: operator("agent.mjs: the agent's avatar"),
   AGENT_TICK_MS: operator('agent.mjs: its loop interval'),
 
+  // ---- dotenv-flow's own (the module the server reads its .env files with: src/server/bootstrap.js) ----
+  // This repository's code does not read them. The image's entrypoint hands them, with WORLD and DB_URI, to its
+  // helper (scripts/lib/worldFolder.mjs SETTING_NAMES, scripts/coo-world-folder.mjs), which loads dotenv-flow the
+  // way the server does and so has to be given what dotenv-flow decides by.
+  DEFAULT_NODE_ENV: operator('dotenv-flow: the NODE_ENV to take when none is set (which .env.<name> files are read)'),
+  DOTENV_FLOW_PATH: operator('dotenv-flow: the folder the .env files are read from, in place of the working directory'),
+  DOTENV_FLOW_PATTERN: operator('dotenv-flow: the naming pattern of the .env files'),
+  DOTENV_FLOW_ENCODING: operator('dotenv-flow: the encoding of the .env files'),
+  DOTENV_FLOW_PURGE_DOTENV: operator('dotenv-flow: forget what `.env` set before the files are merged'),
+  DOTENV_FLOW_DEBUG: operator('dotenv-flow: print what it reads and sets'),
+  DOTENV_FLOW_SILENT: operator(
+    'dotenv-flow: no warning about .env files; the entrypoint helper also sets it for itself, so that only the server warns'
+  ),
+
   // ---- test knobs ----
   ADMIN_ATTEMPT_WAIT_SCALE: {
     class: 'internal',

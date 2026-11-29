@@ -285,7 +285,8 @@ test(
   t => {
     // The kernel's names are bytes. Read as text, a bad byte becomes U+FFFD, and the text is then the name of another
     // folder, which may exist: the entrypoint would give that one away and the server would open the real one.
-    // First on a stand-in (every platform): the system's realpath answers with the bytes /data/w<ff>rld
+    // First on a stand-in (wherever this file's tests run): the system's realpath answers with the bytes
+    // /data/w<ff>rld
     const bytes = Buffer.concat([Buffer.from('/data/w'), Buffer.from([0xff]), Buffer.from('rld')])
     assert.equal(bytes.toString('utf8'), '/data/w�rld')
     const asked = []
@@ -303,7 +304,7 @@ test(
     assert.equal(refused.ok, false)
     assert.equal(
       refused.reason,
-      'WORLD="world" resolves to /app/world: a name in what /app/world resolves to is not valid UTF-8, and the server could not name that folder'
+      'WORLD="world" resolves to /app/world: a name in what /app/world resolves to is not valid UTF-8, and cannot be handed on unchanged as text'
     )
     assert.ok(asked.length > 0 && asked.every(options => options?.encoding === 'buffer'), 'asked for bytes, every time')
     // (valid names of more than one byte per character are fine)
@@ -333,7 +334,7 @@ test(
       fs.symlinkSync(real, path.join(app, 'world'))
       const onDisk = resolveWorldFolder({ world: 'world', appRoot: app })
       assert.equal(onDisk.ok, false)
-      assert.match(onDisk.reason, /is not valid UTF-8, and the server could not name that folder$/)
+      assert.match(onDisk.reason, /is not valid UTF-8, and cannot be handed on unchanged as text$/)
     } finally {
       fs.rmSync(base, { recursive: true, force: true })
     }

@@ -5,10 +5,10 @@
 // real node, with the image's path of coo-world-folder.mjs mapped to this checkout's.)
 //   id               only `id -u` is answered: STUB_UID (0 for the root branch)
 //   su-exec          `su-exec 1001:1001 test …` (the entrypoint's last checks) runs the real `test` as the test's
-//                    own user, which stands for 1001 here as it does for `find`, and `su-exec 1001:1001 env -u
-//                    NODE_OPTIONS node …` (the settings, read as the server's user) runs that command the same way,
-//                    with the real `env`; any other
-//                    command is recorded and not run (it is the server)
+//                    own user, which stands for 1001 here as it does for `find`, and `su-exec 1001:1001 env -i …
+//                    node /app/scripts/coo-world-folder.mjs …` (the settings, read as the server's user) runs that
+//                    command the same way, with the real `env`; any other command is recorded and not run (it is
+//                    the server)
 //   coo-test-command recorded
 //   chown            STUB_CHOWN 'apply' (the default): only `chown -h 1001:1001 <names…>` is accepted, and what it
 //                    stands for is done with the test's own ids: `chgrp -h <the test's group>` on the names (a test
@@ -26,6 +26,7 @@ import path from 'node:path'
 import { spawnSync } from 'node:child_process'
 
 const [name, ...args] = process.argv.slice(2)
+const HELPER = '/app/scripts/coo-world-folder.mjs'
 const dir = process.env.STUB_DIR
 fs.appendFileSync(path.join(dir, 'calls.jsonl'), `${JSON.stringify([name, ...args])}\n`)
 
@@ -52,10 +53,11 @@ switch (name) {
       process.exitCode = 2
     } else if (args[1] === 'test') {
       process.exitCode = run('test', args.slice(2))
-    } else if (args.slice(1, 5).join(' ') === 'env -u NODE_OPTIONS node') {
-      // (the real `env`, and the `node` on the PATH: the test's wrapper, which finds coo-world-folder.mjs in the
-      // checkout. STUB_DOTENV_THEN: from the second `--world` question on, the `.env` file of the working directory
-      // holds this text instead, or is gone when it is empty: a WORLD that changes while the folder is prepared.)
+    } else if (args[1] === 'env' && args.includes(HELPER)) {
+      // (the real `env`, with the environment the entrypoint spelled out, and the `node` on the PATH: the test's
+      // wrapper, which finds coo-world-folder.mjs in the checkout. STUB_DOTENV_THEN: from the second `--world`
+      // question on, the `.env` file of the working directory holds this text instead, or is gone when it is
+      // empty: a WORLD that changes while the folder is prepared.)
       const then = process.env.STUB_DOTENV_THEN
       const worldQuestions = fs
         .readFileSync(path.join(dir, 'calls.jsonl'), 'utf8')
@@ -67,11 +69,6 @@ switch (name) {
         else fs.writeFileSync('.env', then)
       }
       process.exitCode = run('env', args.slice(2), [0, 1, 2, 3])
-    } else if (args[1] === 'node' || args[1] === 'env') {
-      process.stderr.write(
-        `su-exec stand-in: the settings are read with \`env -u NODE_OPTIONS node …\`, got ${JSON.stringify(args)}\n`
-      )
-      process.exitCode = 2
     }
     break
   case 'coo-test-command':

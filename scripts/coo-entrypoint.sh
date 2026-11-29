@@ -67,13 +67,15 @@
 # - A file with a second name outside the world (a hard link) is one file under both names: its owner and mode
 #   change there too.
 # - The last checks are made on the resolved folder. A WORLD whose own spelling leads through a folder that only
-#   root may search passes them, and the server, which opens the path as written, stops at its start-up (EACCES).
+#   root may search, which resolving takes out of the path (a link in it leads to the data folder), passes them,
+#   and the server, which opens the path as written, stops at its start-up (EACCES).
 # - The decision, the walk and the server's use of the path are not one atomic step: something writing the world's
-#   file system in between could swap a link into it. Nothing else runs in the container before the server (the
-#   settings are read by this image's own code, as 1001:1001, in processes that have ended before the walk, and
-#   without the modules NODE_OPTIONS names), and on a Fly volume attached to one machine nothing else writes the
-#   volume at that moment. The container's environment itself is trusted: this script, as root, runs under its PATH
-#   and whatever else of it the system's loader obeys.
+#   file system in between could swap a link into it. What runs in the container before the server is this script
+#   and what it starts: the image's own code, asked about the settings as 1001:1001 with an environment of its
+#   own (once before the walk, in a process that has ended by then, and again after it), and the image's health
+#   check. On a Fly volume attached to one machine nothing else writes the volume at that moment; another
+#   container that shares the volume could. The container's environment itself is trusted: this script, as root,
+#   runs under its PATH and whatever else of it the system's loader obeys.
 #
 # Every message starts with `[entrypoint]`; scripts/lib/imageCheck.mjs looks for them in a container's log.
 # test/entrypoint.test.js runs this very file with stand-ins for `id`, `su-exec`, `chown` and `find`, and for `node`
@@ -105,15 +107,35 @@ else
   }
 fi
 
-# The server's WORLD, read as that user and with the command's arguments (coo-world-folder.mjs --world: exit 3 when
-# there is none). Without NODE_OPTIONS: a module the container's settings make node preload is the server's to
-# load, not something to run before the walk below, which relies on nothing else running in the container (such a
-# module, kept where the service user can write, could leave a process behind that renames folders under the
-# walk). The helper answers on descriptor 3, which is what `$(...)` takes here, and its stdout goes to stderr:
-# whatever else writes to stdout in that process (dotenv-flow's debug lines) is not taken for the answer. The
-# trailing dot keeps a line break at the end of the value through `$(...)`, which drops trailing line breaks.
+# A question to coo-world-folder.mjs about the server's settings ($1: --world or --database; then the command's
+# words), asked as the user the command will run as. Of the container's environment that process gets PATH and the
+# variables that decide the answer, each only if it is set (an empty one is passed on as empty): WORLD, DB_URI, and
+# the ones dotenv-flow reads (SETTINGS). Nothing else: what the rest could make node load before it runs the
+# helper (NODE_OPTIONS, NODE_COMPILE_CACHE, OPENSSL_CONF, …) is the server's business. The walk below relies on
+# nothing else running in the container, and code that the service user can write, run here, could leave a
+# process behind that renames folders under it. The helper answers on descriptor 3, which is what `$(...)` takes
+# from the callers below, and its stdout goes to stderr: whatever else writes to stdout in that process
+# (dotenv-flow's debug lines) is not taken for the answer.
+# (a PATH for the processes started with an environment of their own, should this one have none)
+path="${PATH:-/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin}"
+SETTINGS="WORLD DB_URI NODE_ENV DEFAULT_NODE_ENV DOTENV_FLOW_PATH DOTENV_FLOW_PATTERN DOTENV_FLOW_ENCODING DOTENV_FLOW_PURGE_DOTENV DOTENV_FLOW_DEBUG DOTENV_FLOW_SILENT"
+ask() {
+  question="$1"
+  shift
+  set -- node /app/scripts/coo-world-folder.mjs "$question" -- "$@"
+  # (the names are the fixed ones above; a value is never read as shell text: `eval` only spells `"NAME=$NAME"`)
+  for name in $SETTINGS; do
+    if eval "[ -n \"\${$name+set}\" ]"; then
+      eval "set -- \"$name=\$$name\" \"\$@\""
+    fi
+  done
+  try env -i PATH="$path" "$@" 3>&1 1>&2
+}
+
+# The server's WORLD (--world: exit 3 when there is none). The trailing dot keeps a line break at the end of the
+# value through `$(...)`, which drops trailing line breaks.
 effective_world() {
-  { try env -u NODE_OPTIONS node /app/scripts/coo-world-folder.mjs --world -- "$@" 3>&1 1>&2; } && printf .
+  ask --world "$@" && printf .
 }
 status=0
 world="$(effective_world "$@")" || status=$?
@@ -135,7 +157,7 @@ world="${world%.}"
 # (`env -i`): what the container's settings would make node load or write is the server's business, as 1001:1001,
 # not this one's as root. The answer on descriptor 3 and the dot as above.
 world_folder() {
-  { env -i PATH="$PATH" WORLD="$world" node /app/scripts/coo-world-folder.mjs --folder 3>&1 1>&2; } && printf .
+  { env -i PATH="$path" WORLD="$world" node /app/scripts/coo-world-folder.mjs --folder 3>&1 1>&2; } && printf .
 }
 status=0
 dir="$(world_folder)" || status=$?
@@ -154,7 +176,7 @@ dir="${dir%.}"
 check_database() {
   db="$dir/db.sqlite"
   if [ -e "$db" ] || [ -L "$db" ]; then
-    kind="$(try env -u NODE_OPTIONS node /app/scripts/coo-world-folder.mjs --database -- "$@" 3>&1 1>&2)" ||
+    kind="$(ask --database "$@")" ||
       die "could not tell which database the server would open; not starting"
     case "$kind" in
       sqlite) ;;

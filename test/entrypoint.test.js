@@ -99,7 +99,16 @@ function sandbox() {
     if (dotenv === null) fs.rmSync(envFile, { force: true })
     else fs.writeFileSync(envFile, dotenv)
     const out = spawnSync(shell, [script, ...args], { encoding: 'utf8', env, cwd: dir, timeout: 30_000 })
-    return { status: out.status, stdout: out.stdout, stderr: out.stderr, calls: calls() }
+    // a question about the settings: the environment the entrypoint spelled out for it is kept apart
+    const settings = []
+    const shown = calls().map(call => {
+      const at = call.indexOf('/app/scripts/coo-world-folder.mjs')
+      if (call[0] !== 'su-exec' || call[2] !== 'env' || at === -1) return call
+      assert.deepEqual([call[3], call[at - 1]], ['-i', 'node'], JSON.stringify(call))
+      settings.push(call.slice(4, at - 1))
+      return [...call.slice(0, 4), '…', ...call.slice(at - 1)]
+    })
+    return { status: out.status, stdout: out.stdout, stderr: out.stderr, calls: shown, settings, PATH }
   }
   return { dir, run, remove: () => fs.rmSync(dir, { recursive: true, force: true }) }
 }
@@ -160,12 +169,13 @@ function makeWorld(base, { own, other }) {
 }
 
 const names = (calls, stand) => calls.filter(call => call[0] === stand).map(call => call.slice(1))
-// Started as root, the entrypoint reads the server's settings as 1001:1001: `su-exec 1001:1001 env -u NODE_OPTIONS
-// node /app/scripts/coo-world-folder.mjs --world|--database -- <the command>`. `asked` is those questions, in
-// order, from the helper's path on; `suExec` is everything else it ran through su-exec (its `test` checks, and the
-// command).
+// Started as root, the entrypoint reads the server's settings as 1001:1001: `su-exec 1001:1001 env -i PATH=…
+// [NAME=value …] node /app/scripts/coo-world-folder.mjs --world|--database -- <the command>`. A run's calls show
+// such a question with `…` in place of the environment it spelled out (which is in the run's `settings`, one list
+// of words per question). `asked` is those questions, in order, from the helper's path on; `suExec` is everything
+// else it ran through su-exec (its `test` checks, and the command).
 const HELPER = '/app/scripts/coo-world-folder.mjs'
-const AS_SERVICE = ['1001:1001', 'env', '-u', 'NODE_OPTIONS', 'node']
+const AS_SERVICE = ['1001:1001', 'env', '-i', '…', 'node']
 const isQuestion = args => AS_SERVICE.every((word, i) => args[i] === word)
 const suExec = calls => names(calls, 'su-exec').filter(args => !isQuestion(args))
 const asked = calls =>
@@ -596,6 +606,65 @@ for (const shell of SHELLS) {
     }
   })
 
+  test(`the entrypoint (${shell}): the settings are read with an environment of their own: PATH and what decides the answer`, t => {
+    const reason = skipReason() ?? (available(shell) ? null : `${shell} is not installed`)
+    if (reason) return skipOrFail(t, reason)
+    const { box, reason: tmp } = usableBox()
+    if (tmp) return skipOrFail(t, tmp)
+    try {
+      const world = path.join(box.dir, 'world')
+      const settingsFolder = path.join(box.dir, 'settings')
+      fs.mkdirSync(world)
+      fs.mkdirSync(settingsFolder)
+      fs.writeFileSync(path.join(world, 'db.sqlite'), 'x')
+      const value = 'a "quoted" $HOME `id` $(id) value\nwith a line break'
+      const out = box.run(shell, {
+        world: worldFor(world),
+        extra: {
+          // what decides the answer: passed on when set, an empty value as empty
+          DB_URI: '',
+          NODE_ENV: 'production',
+          DOTENV_FLOW_PATH: settingsFolder,
+          DOTENV_FLOW_PATTERN: value,
+          // what could make node load something first, and the rest of a container's settings: not passed on
+          NODE_OPTIONS: '--no-warnings',
+          NODE_COMPILE_CACHE: path.join(box.dir, 'cache'),
+          OPENSSL_CONF: path.join(box.dir, 'openssl.cnf'),
+          NODE_PATH: box.dir,
+          LD_PRELOAD: '',
+          JWT_SECRET: 'not for the helper',
+        },
+      })
+      assert.equal(out.status, 0, out.stderr)
+      const expected = [
+        `PATH=${out.PATH}`,
+        // (in the order the script spells them: the last name of its list first)
+        `DOTENV_FLOW_PATTERN=${value}`,
+        `DOTENV_FLOW_PATH=${settingsFolder}`,
+        'NODE_ENV=production',
+        'DB_URI=',
+        `WORLD=${worldFor(world)}`,
+      ]
+      // the WORLD before the walk and after it, and the database: the same environment each time
+      assert.deepEqual(out.settings, [expected, expected, expected])
+      assert.deepEqual(asked(out.calls), [question('--world'), question('--world'), question('--database')])
+      // with nothing of it set: PATH alone
+      const bare = box.run(shell, { world: undefined })
+      assert.deepEqual(bare.settings, [[`PATH=${bare.PATH}`]])
+      // the names the script passes on are WORLD, DB_URI and the ones dotenv-flow reads from the environment
+      const passed = fs
+        .readFileSync(script, 'utf8')
+        .match(/^SETTINGS="([^"]+)"$/m)[1]
+        .split(' ')
+      const dotenvFlow = fs.readFileSync(path.join(root, 'node_modules/dotenv-flow/lib/env-options.js'), 'utf8')
+      const read = [...dotenvFlow.slice(0, dotenvFlow.indexOf('};')).matchAll(/^\s+([A-Z_]+): '/gm)].map(m => m[1])
+      assert.ok(read.length >= 8, `the names dotenv-flow reads were found (${read})`)
+      assert.deepEqual(passed, ['WORLD', 'DB_URI', ...read])
+    } finally {
+      box.remove()
+    }
+  })
+
   test(`the entrypoint (${shell}): a module NODE_OPTIONS preloads is not run before the server, and a WORLD that changes stops the start`, t => {
     const reason = skipReason() ?? (available(shell) ? null : `${shell} is not installed`)
     if (reason) return skipOrFail(t, reason)
@@ -921,23 +990,19 @@ test('the Dockerfile runs this script as its entrypoint, as root, and the server
   // the decision it runs is in the image at the path it names: scripts/ is copied to /app/scripts
   assert.match(production, /\nCOPY --from=builder \/app\/scripts \.\/scripts\n/)
   const entrypoint = fs.readFileSync(script, 'utf8')
+  assert.ok(entrypoint.includes('  set -- node /app/scripts/coo-world-folder.mjs "$question" -- "$@"\n'))
+  assert.ok(entrypoint.includes('  try env -i PATH="$path" "$@" 3>&1 1>&2\n'))
+  assert.ok(entrypoint.includes('  ask --world "$@" && printf .\n'))
   assert.ok(
     entrypoint.includes(
-      '{ try env -u NODE_OPTIONS node /app/scripts/coo-world-folder.mjs --world -- "$@" 3>&1 1>&2; } && printf .'
+      '{ env -i PATH="$path" WORLD="$world" node /app/scripts/coo-world-folder.mjs --folder 3>&1 1>&2; } && printf .'
     )
   )
-  assert.ok(
-    entrypoint.includes(
-      '{ env -i PATH="$PATH" WORLD="$world" node /app/scripts/coo-world-folder.mjs --folder 3>&1 1>&2; } && printf .'
-    )
-  )
-  assert.ok(
-    entrypoint.includes(
-      '"$(try env -u NODE_OPTIONS node /app/scripts/coo-world-folder.mjs --database -- "$@" 3>&1 1>&2)"'
-    )
-  )
-  // (every run of the helper is one of those three)
-  assert.equal(entrypoint.match(/^[^#\n]*coo-world-folder\.mjs/gm).length, 3)
+  assert.ok(entrypoint.includes('    kind="$(ask --database "$@")" ||\n'))
+  // (the helper is run from those two places and no other, and never without an environment of its own)
+  assert.equal(entrypoint.match(/^[^#\n]*coo-world-folder\.mjs/gm).length, 2)
+  assert.equal(entrypoint.match(/^[^#\n]*\benv -i PATH="\$path" /gm).length, 2)
+  assert.ok(!/^[^#\n]*\bnode\b(?! \/app\/scripts\/coo-world-folder\.mjs)/m.test(entrypoint.replace(/^\s*#.*$/gm, '')))
   // started as root, every `exec` of the command goes through su-exec: the two bare ones are behind a test of the uid
   assert.equal(entrypoint.match(/^\s*exec su-exec 1001:1001 "\$@"$/gm).length, 2)
   assert.equal(entrypoint.match(/^\s*exec "\$@"$/gm).length, 2)

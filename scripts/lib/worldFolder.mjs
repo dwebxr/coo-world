@@ -19,7 +19,8 @@
 //      the accounts. Handed to 1001, those could be replaced by the server, and the entrypoint runs as root;
 //    - /tmp itself: the owner of that shared, sticky folder may remove anyone's files in it;
 //    - a folder that exists but is not a folder, a link that leads nowhere, a path that cannot be looked at, a
-//      path that resolves to a name that is not valid UTF-8 (the server could not name that folder either);
+//      path that resolves to a name that is not valid UTF-8 (the server reaches it through the link all the same;
+//      what cannot be done is to hand that name to `find` and `chown` as text without changing it);
 //    - (a belt) a resolved folder whose realpath is not itself.
 //    Not refused, on purpose: folders BELOW /tmp (a throw-away world), and /data, /mnt, /media, /srv and anything else
 //    outside the trees above: a data volume mounted outside /app (`WORLD=../data` with a volume at /data) has to
@@ -134,7 +135,7 @@ export function resolveWorldFolder({ world, appRoot = APP_ROOT, fs = nodeFs }) {
   try {
     real = realpath(existing)
   } catch (err) {
-    if (err?.code === 'NOT_UTF8') return refuse(joined, `${err.message}, and the server could not name that folder`)
+    if (err?.code === 'NOT_UTF8') return refuse(joined, `${err.message}, and cannot be handed on unchanged as text`)
     return refuse(joined, `${existing} is a link that leads nowhere, or through one (${err?.code ?? err})`)
   }
   // (path.join took every `..` and `.` out; looked at again, since the names are put after a resolved path)

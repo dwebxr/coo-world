@@ -20,15 +20,17 @@
 //   these.
 // THE ANSWER IS WRITTEN TO FILE DESCRIPTOR 3, not to stdout (the entrypoint calls this with `3>&1 1>&2`, so that
 // its `$(...)` takes the answer and stdout goes to stderr): whatever else writes to stdout in this process
-// (dotenv-flow's debug lines) is then not part of the answer. Called without a descriptor 3, it exits 2.
+// (dotenv-flow's debug lines) is then not part of the answer. Called without a descriptor 3, it exits 2 where it
+// has an answer to write (an exit 1 or 3 writes none, and stays 1 or 3).
 //
 // --world and --database read the settings the way the server reads them: src/server/bootstrap.js imports
 // `dotenv-flow/config`, and so does this. What that module looks at is the same here as there, as long as the
 // entrypoint runs this
 //   - in the same working directory (it does: neither changes it),
-//   - with the same environment (NODE_ENV and the DOTENV_FLOW_* variables among it), but for NODE_OPTIONS, which
-//     the entrypoint takes out: a module it would preload is not run here, so what such a module does to the
-//     settings is not seen,
+//   - with the part of the environment that decides the answer (WORLD, DB_URI, NODE_ENV, DEFAULT_NODE_ENV and
+//     the DOTENV_FLOW_* variables: the entrypoint passes those on, and PATH, and nothing else, so that nothing the
+//     container's settings could make node load, NODE_OPTIONS for one, runs here: what such a module would do to
+//     the settings is not seen),
 //   - as the same user (the entrypoint runs these two questions as the user the command will run as, through
 //     su-exec when it was started as root: a .env file that user cannot read is not read here either),
 //   - and with the command's own arguments after `--` (dotenv-flow also reads options such as

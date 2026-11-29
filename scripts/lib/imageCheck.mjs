@@ -1438,7 +1438,8 @@ export async function runImageCheck({
     await stop(second, STOPS.sigint)
 
     // 4. modes root could live with: db.sqlite root's with mode 0400, a folder of mode 0500. The next start gives
-    // both back with owner read and write, 1001:1001 can write them, and a stop's final save is written
+    // both back with owner read and write, 1001:1001 can write them, and a stop's final save completes (no row is
+    // changed before it: this does not show one being written)
     const db = `${WORLD_PATH}/db.sqlite`
     const assets = `${WORLD_PATH}/assets`
     const breakperms = await throwaway('breakperms', {

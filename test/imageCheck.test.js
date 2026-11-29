@@ -3002,6 +3002,7 @@ test('image.yml: read-only, pinned to the commits ci.yml uses, no Docker action,
     'package.json',
     'package-lock.json',
     '.nvmrc',
+    '.npmrc',
     // all of it: the build scripts, the entrypoint and the decision it runs, this check, and the image holds the
     // folder itself (COPY --from=builder /app/scripts)
     'scripts/**',

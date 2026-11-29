@@ -243,18 +243,60 @@ test('world folder: what cannot be looked at, and the belt, through a stand-in f
   )
 })
 
+test('world folder: a `..` in a link is followed as the kernel follows it, not shortened first', posixOnly, () => {
+  // world -> data/active/../save, where data/active -> mnt/blue/current. The kernel (and so the server, `mkdir` and
+  // `find`) goes through the link first: mnt/blue/current/.. is mnt/blue, and the world is mnt/blue/save. Node's
+  // realpath in JavaScript shortens `active/..` away and says data/save, which also exists: the entrypoint would
+  // give away one folder and the server would use the other.
+  const base = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'coo-world-dots-')))
+  try {
+    const app = path.join(base, 'app')
+    for (const folder of ['app', 'data/save', 'mnt/blue/current', 'mnt/blue/save']) {
+      fs.mkdirSync(path.join(base, folder), { recursive: true })
+    }
+    fs.symlinkSync(path.join(base, 'mnt/blue/current'), path.join(base, 'data/active'))
+    // (written out: path.join would shorten the `..` itself)
+    fs.symlinkSync(`${base}/data/active/../save`, path.join(app, 'world'))
+    const kernel = path.join(base, 'mnt/blue/save')
+    assert.equal(fs.realpathSync.native(path.join(app, 'world')), kernel)
+    assert.deepEqual(resolveWorldFolder({ world: 'world', appRoot: app }), {
+      ok: true,
+      folder: kernel,
+      joined: path.join(app, 'world'),
+    })
+    // a world that does not exist yet below such a link is put after the same folder
+    assert.equal(resolveWorldFolder({ world: 'world/new/one', appRoot: app }).folder, path.join(kernel, 'new/one'))
+    // and a link whose `..` leads into the image's code is refused for where it really leads
+    fs.mkdirSync(path.join(app, 'build'))
+    fs.mkdirSync(path.join(base, 'elsewhere/deep'), { recursive: true })
+    fs.symlinkSync(path.join(app, 'build'), path.join(base, 'elsewhere/deep/code'))
+    fs.symlinkSync(`${base}/elsewhere/deep/code/../build`, path.join(app, 'sneaky'))
+    const refused = resolveWorldFolder({ world: 'sneaky', appRoot: app })
+    assert.equal(refused.ok, false)
+    assert.match(refused.reason, /that is the image's own code \(at or under /)
+  } finally {
+    fs.rmSync(base, { recursive: true, force: true })
+  }
+})
+
 test('world folder: the CLI answers --folder, --world and --database', posixOnly, () => {
   const cli = path.join(root, 'scripts/coo-world-folder.mjs')
   // (an empty working directory of its own: --world and --database read the .env files there, as the server does)
   const cwd = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'coo-world-cli-')))
   try {
-    const call = (args, env = {}) => {
-      const out = spawnSync(process.execPath, [cli, ...args], {
+    // (the answer is on descriptor 3; `stdout` here is that answer, and what the process wrote to its real stdout
+    // must be nothing unless a test says otherwise)
+    const run = (args, env = {}) =>
+      spawnSync(process.execPath, [cli, ...args], {
         encoding: 'utf8',
         cwd,
         env: { PATH: process.env.PATH, ...env },
+        stdio: ['ignore', 'pipe', 'pipe', 'pipe'],
       })
-      return [out.status, out.stdout, out.stderr]
+    const call = (args, env = {}) => {
+      const out = run(args, env)
+      assert.equal(out.stdout, '', `stdout of ${JSON.stringify(args)}`)
+      return [out.status, out.output[3], out.stderr]
     }
     const refusedBuild =
       '[entrypoint] refused: WORLD="build" resolves to /app/build: that is the image\'s own code (at or under /app/build)\n'
@@ -300,19 +342,25 @@ test('world folder: the CLI answers --folder, --world and --database', posixOnly
     assert.deepEqual(call(['--world', '--', ...server, `--dotenv-flow-path=${elsewhere}`]), [0, 'from-elsewhere', ''])
     assert.deepEqual(call(['--world', '--', ...server, '--dotenv-flow-path', elsewhere]), [0, 'from-elsewhere', ''])
     assert.deepEqual(call(['--world', '--', ...server, '--node-env=production']), [0, 'from-production', ''])
-    // ... and with dotenv-flow's debug lines turned on, by the variable or by the command: stdout is the answer and
-    // nothing else, the lines are on stderr
+    // ... and with dotenv-flow's debug lines turned on, by the variable or by the command: they are on the real
+    // stdout (which the entrypoint sends to stderr), and the answer on descriptor 3 is the answer and nothing else
     for (const [args, env] of [
       [['--world'], { DOTENV_FLOW_DEBUG: 'true' }],
       [['--world', '--', ...server, '--dotenv-flow-debug=true'], {}],
+      [['--database'], { DOTENV_FLOW_DEBUG: 'true' }],
     ]) {
-      const [status, stdout, stderr] = call(args, env)
-      assert.deepEqual([status, stdout], [0, 'from-file'])
-      assert.match(stderr, /\[dotenv-flow@[^\]]+\]/)
+      const out = run(args, env)
+      assert.deepEqual([out.status, out.output[3]], [0, args[0] === '--world' ? 'from-file' : 'postgres\n'])
+      assert.match(out.stdout + out.stderr, /\[dotenv-flow@[^\]]+\]/)
     }
-    const [debugStatus, debugOut, debugErr] = call(['--database'], { DOTENV_FLOW_DEBUG: 'true' })
-    assert.deepEqual([debugStatus, debugOut], [0, 'postgres\n'])
-    assert.match(debugErr, /\[dotenv-flow@[^\]]+\]/)
+    // without a descriptor 3 there is no answer: exit 2, and nothing on stdout
+    const closed = spawnSync(process.execPath, [cli, '--world'], {
+      encoding: 'utf8',
+      cwd,
+      env: { PATH: process.env.PATH, WORLD: 'world' },
+    })
+    assert.deepEqual([closed.status, closed.stdout], [2, ''])
+    assert.match(closed.stderr, /^\[entrypoint\] could not write the answer to descriptor 3 /)
 
     // --database: what the server would open
     assert.deepEqual(call(['--database']), [0, 'postgres\n', ''], 'DB_URI from the .env file')

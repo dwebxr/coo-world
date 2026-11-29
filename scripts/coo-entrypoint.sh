@@ -99,10 +99,12 @@ else
 fi
 
 # The server's WORLD, read as that user and with the command's arguments (coo-world-folder.mjs --world: exit 3 when
-# there is none). The trailing dot keeps a line break at the end of the value through `$(...)`, which drops trailing
-# line breaks.
+# there is none). The helper answers on descriptor 3, which is what `$(...)` takes here, and its stdout goes to
+# stderr: whatever else writes to stdout in that process (a module preloaded through NODE_OPTIONS, dotenv-flow's
+# debug lines) is not taken for the answer. The trailing dot keeps a line break at the end of the value through
+# `$(...)`, which drops trailing line breaks.
 effective_world() {
-  try node /app/scripts/coo-world-folder.mjs --world -- "$@" && printf .
+  { try node /app/scripts/coo-world-folder.mjs --world -- "$@" 3>&1 1>&2; } && printf .
 }
 status=0
 world="$(effective_world "$@")" || status=$?
@@ -120,9 +122,11 @@ esac
 world="${world%.}"
 
 # The folder for that WORLD, or exit 1 with the reason (coo-world-folder.mjs --folder, as this script's own user:
-# root sees every folder on the way). The dot as above.
+# root sees every folder on the way). That process gets WORLD and PATH and nothing else of the environment
+# (`env -i`): what the container's settings would make node load or write (NODE_OPTIONS and the like) is the
+# server's business, as 1001:1001, not this one's as root. The answer on descriptor 3 and the dot as above.
 world_folder() {
-  WORLD="$world" node /app/scripts/coo-world-folder.mjs --folder && printf .
+  { env -i PATH="$PATH" WORLD="$world" node /app/scripts/coo-world-folder.mjs --folder 3>&1 1>&2; } && printf .
 }
 status=0
 dir="$(world_folder)" || status=$?
@@ -141,7 +145,7 @@ dir="${dir%.}"
 check_database() {
   db="$dir/db.sqlite"
   if [ -e "$db" ] || [ -L "$db" ]; then
-    kind="$(try node /app/scripts/coo-world-folder.mjs --database -- "$@")" ||
+    kind="$(try node /app/scripts/coo-world-folder.mjs --database -- "$@" 3>&1 1>&2)" ||
       die "could not tell which database the server would open; not starting"
     case "$kind" in
       sqlite) ;;
@@ -215,6 +219,14 @@ if [ -n "$modes" ]; then
     die "could not give the owner read and write under $dir: ${#left} of ${#modes} entries still lack it after the chmod; not starting"
 fi
 say "entries given u+rw (files) or u+rwx (folders) under $dir: ${#modes}"
+
+# The server's WORLD once more, now that 1001:1001 owns the world and can read what is in it: it has to be the one
+# the folder was prepared for. (A .env file the service user could not read before, because it is or leads into
+# the world, would otherwise give the server another WORLD than the one read above.)
+# (a reading that fails or finds no WORLD leaves no dot behind, and so is not the same either)
+world_now="$(effective_world "$@")" || world_now=
+[ "$world_now" = "$world." ] ||
+  die "not starting: the server's WORLD is not the same after $dir was given to 1001:1001 as before (a .env file inside the world?)"
 
 # Last, as 1001:1001 itself: what the server needs before it can save. Whatever the reason this fails (a folder above
 # the world folder that 1001 may not search, a db.sqlite that is a link to a root-owned file elsewhere), a server

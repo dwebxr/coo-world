@@ -29,8 +29,9 @@ const dir = process.env.STUB_DIR
 fs.appendFileSync(path.join(dir, 'calls.jsonl'), `${JSON.stringify([name, ...args])}\n`)
 
 const own = { uid: String(process.getuid()), gid: String(process.getgid()) }
-const run = (command, argv) => {
-  const result = spawnSync(command, argv, { stdio: 'inherit' })
+// (`stdio`: the node questions answer on descriptor 3, which the entrypoint opened for them)
+const run = (command, argv, stdio = 'inherit') => {
+  const result = spawnSync(command, argv, { stdio })
   if (result.error) throw result.error
   return result.status ?? 1
 }
@@ -52,7 +53,7 @@ switch (name) {
       process.exitCode = run('test', args.slice(2))
     } else if (args[1] === 'node') {
       // (the `node` on the PATH: the test's wrapper, which finds coo-world-folder.mjs in the checkout)
-      process.exitCode = run('node', args.slice(2))
+      process.exitCode = run('node', args.slice(2), [0, 1, 2, 3])
     }
     break
   case 'coo-test-command':

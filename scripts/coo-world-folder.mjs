@@ -18,6 +18,9 @@
 //     exit 1  refused: `[entrypoint] refused: WORLD="…" resolves to <folder>: <why>` on stderr
 //   exit 2, for each: something went wrong in the answer itself (the error on stderr), or the arguments are not
 //   these.
+// THE ANSWER IS WRITTEN TO FILE DESCRIPTOR 3, not to stdout (the entrypoint calls this with `3>&1 1>&2`): whatever
+// else writes to stdout in this process (dotenv-flow's debug lines, a module that NODE_OPTIONS preloads) is then
+// not part of the answer. "On stdout" above is where the entrypoint's `$(...)` finds it.
 //
 // --world and --database read the settings the way the server reads them: src/server/bootstrap.js imports
 // `dotenv-flow/config`, and so does this. What that module looks at is the same here as there, as long as the
@@ -32,10 +35,12 @@
 //     --dotenv-flow-path=…"`) hides such an option from here.
 // By dotenv-flow's own rules a value in the environment wins over a file's, an empty one too (unless
 // DOTENV_FLOW_PURGE_DOTENV asks it to forget what `.env` holds first; that is its decision here and there alike).
-// Two things are changed, in this process only: dotenv-flow is told to be silent (DOTENV_FLOW_SILENT: the server
-// prints the warning about missing or unreadable .env files itself), and whatever the module writes to stdout while
-// it loads (its debug lines, with DOTENV_FLOW_DEBUG) goes to stderr, so that stdout holds the answer and nothing
-// else.
+// One thing is changed, in this process only: dotenv-flow is told to be silent (DOTENV_FLOW_SILENT: the server
+// prints the warning about missing or unreadable .env files itself).
+// What this cannot see is a setting that reaches the server some other way: Node's own `--env-file`, a wrapper that
+// sets or drops something before it starts the server. The entrypoint then prepares the folder of the WORLD read
+// here (or none), and the server, never root, runs on the one it was given.
+import { writeSync } from 'node:fs'
 import { databaseKind, resolveWorldFolder } from './lib/worldFolder.mjs'
 
 const QUESTIONS = ['--world', '--database', '--folder']
@@ -45,15 +50,18 @@ const fail = text => {
   process.exitCode = 2
 }
 
+// (a failure to write it, a descriptor 3 that is not open, is an error of the answer: exit 2)
+const answer = text => {
+  try {
+    writeSync(3, text)
+  } catch (err) {
+    fail(`could not write the answer to descriptor 3 (call this with \`3>&1\`): ${err?.code ?? err}`)
+  }
+}
+
 async function loadEnvFiles() {
   process.env.DOTENV_FLOW_SILENT = 'true'
-  const write = process.stdout.write
-  process.stdout.write = (...args) => process.stderr.write(...args)
-  try {
-    await import('dotenv-flow/config')
-  } finally {
-    process.stdout.write = write
-  }
+  await import('dotenv-flow/config')
 }
 
 async function main([question, ...rest]) {
@@ -67,7 +75,7 @@ async function main([question, ...rest]) {
     try {
       const result = resolveWorldFolder({ world: process.env.WORLD ?? '' })
       if (result.ok) {
-        process.stdout.write(result.folder)
+        answer(result.folder)
       } else {
         process.stderr.write(`[entrypoint] refused: ${result.reason}\n`)
         process.exitCode = 1
@@ -83,9 +91,9 @@ async function main([question, ...rest]) {
     return fail(`could not read the .env files as the server does (dotenv-flow): ${err?.message ?? err}`)
   }
   if (question === '--database') {
-    process.stdout.write(`${databaseKind(process.env)}\n`)
+    answer(`${databaseKind(process.env)}\n`)
   } else if (process.env.WORLD) {
-    process.stdout.write(process.env.WORLD)
+    answer(process.env.WORLD)
   } else {
     process.exitCode = 3
   }

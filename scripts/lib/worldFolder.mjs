@@ -7,7 +7,9 @@
 // 2. That path is resolved: its deepest part that exists is put through realpath, and the part that does not exist
 //    yet is put back after it. The resolved folder is what the entrypoint creates, gives away and chmods. So a link
 //    anywhere in the path is followed here as `mkdir` and `find` would follow it, and a world that is a link to a
-//    data folder is taken as that data folder.
+//    data folder is taken as that data folder. The realpath is the system's own (fs.realpathSync.native): Node's
+//    other one, written in JavaScript, shortens a `..` in a link's target before it has followed the links in front
+//    of it, and so names another folder than the one the kernel, and with it the server, reaches.
 // 3. Refused, for the joined path and for the resolved folder alike:
 //    - `/`;
 //    - the app root, and any folder at or under its build, node_modules, src or scripts (the image's code), as
@@ -59,9 +61,11 @@ const trimmed = folder => (folder.length > 1 && folder.endsWith('/') ? folder.sl
 
 /**
  * The folder for `world`: `{ ok: true, folder, joined }`, or `{ ok: false, reason }` naming the WORLD value and the
- * folder. `fs` is node:fs or a stand-in with lstatSync, realpathSync and statSync.
+ * folder. `fs` is node:fs or a stand-in with lstatSync, realpathSync (its `native`, when it has one) and statSync.
  */
 export function resolveWorldFolder({ world, appRoot = APP_ROOT, fs = nodeFs }) {
+  // the system's realpath (a stand-in without one is asked its own)
+  const realpath = target => (fs.realpathSync.native ?? fs.realpathSync)(target)
   const named = `WORLD=${JSON.stringify(world ?? '')}`
   if (typeof world !== 'string' || world === '') return { ok: false, reason: `${named} names no folder` }
   const joined = trimmed(path.join(`${appRoot}/`, world))
@@ -70,7 +74,7 @@ export function resolveWorldFolder({ world, appRoot = APP_ROOT, fs = nodeFs }) {
   // the image's code, as written and as resolved (in the image /app is no link; elsewhere it may be)
   const roots = [appRoot]
   try {
-    roots.push(fs.realpathSync(appRoot))
+    roots.push(realpath(appRoot))
   } catch {
     // (no app root here: the written one is all there is)
   }
@@ -117,7 +121,7 @@ export function resolveWorldFolder({ world, appRoot = APP_ROOT, fs = nodeFs }) {
   }
   let real
   try {
-    real = fs.realpathSync(existing)
+    real = realpath(existing)
   } catch (err) {
     return refuse(joined, `${existing} is a link that leads nowhere, or through one (${err?.code ?? err})`)
   }
@@ -135,7 +139,7 @@ export function resolveWorldFolder({ world, appRoot = APP_ROOT, fs = nodeFs }) {
   if (byPlace) return byPlace
   for (const shared of SHARED_FOLDERS) {
     try {
-      if (folder === fs.realpathSync(shared)) {
+      if (folder === realpath(shared)) {
         return refuse(
           folder,
           `that is ${shared}, shared by every user of the container (a folder below it may be used)`
@@ -146,7 +150,7 @@ export function resolveWorldFolder({ world, appRoot = APP_ROOT, fs = nodeFs }) {
     }
   }
   // a belt: what was resolved resolves to itself
-  if (fs.realpathSync(real) !== real) return refuse(folder, `${real} does not resolve to itself`)
+  if (realpath(real) !== real) return refuse(folder, `${real} does not resolve to itself`)
   return { ok: true, folder, joined }
 }
 

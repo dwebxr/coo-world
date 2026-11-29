@@ -15,9 +15,8 @@ import compress from '@fastify/compress'
 import { compressOptions } from './compressOptions'
 
 import { createServerWorld } from '../core/createServerWorld'
-import { PROTOCOL_VERSION, writePacket } from '../core/packets'
 import { buildPublicEnv, unlistedPublicEnvNote } from '../core/extras/publicEnv'
-import { readJWT } from '../core/utils-server'
+import { claimedSessionUser, readJWT, readJWTNow } from '../core/utils-server'
 import { getDB } from './db'
 import { Storage, readStorageLimitsEnv } from './Storage'
 import { installShutdown, stopApps } from './shutdown'
@@ -27,11 +26,12 @@ import { cleaner } from './cleaner'
 import { errorHandler } from './errorHandler'
 import { checkJwtSecret, checkPreviousJwtSecret } from './jwtSecret'
 import { adminMode, adminStartupNotes } from './adminCode'
-import { pageRoutes, readHstsEnv, securityHeaders } from './pageRoutes'
+import { cspModeNote, pageRoutes, readCspModeEnv, readHstsEnv, securityHeaders } from './pageRoutes'
 import { cspReportRoute } from './cspReports'
 import { walletOf } from './solana-gating'
-import { clientIpKeys, createUploadLimits, readUploadLimitsEnv } from './uploadLimits'
-import { createConnectionLimits, readConnectionLimitsEnv } from './connectionLimits'
+import { createUploadLimits, readUploadLimitsEnv } from './uploadLimits'
+import { createConnectionLimits, keptPlacesNote, readConnectionLimitsEnv } from './connectionLimits'
+import { createWsRoute } from './wsRoute'
 import { assetRoutes, uploadRoutes } from './uploadRoutes'
 import { readKickEnv } from './kickList'
 import { describeHoldingContracts, readHoldingContractsEnv } from './evmHoldings'
@@ -49,6 +49,9 @@ if (!process.env.PORT) {
 }
 // HSTS_MAX_AGE (pageRoutes.js): a bad value stops here
 const hstsMaxAge = readHstsEnv(process.env)
+// CSP_MODE (pageRoutes.js): how the world page's policy is sent; a bad value stops here, and the mode is said
+const cspMode = readCspModeEnv(process.env)
+console.log(cspModeNote(cspMode))
 checkJwtSecret(process.env.JWT_SECRET)
 checkPreviousJwtSecret(process.env.JWT_SECRET_PREVIOUS, process.env.JWT_SECRET)
 // the admin mode (a code, open to all, or locked: adminCode.js) and what there is to say about it
@@ -80,7 +83,10 @@ if (!(maxUploadSize > 0)) {
   throw new Error('[envs] PUBLIC_MAX_UPLOAD_SIZE must be a positive number of megabytes')
 }
 const uploadLimitsConfig = readUploadLimitsEnv(process.env) // UPLOAD_*; throws on a bad value
-const connectionLimitsConfig = readConnectionLimitsEnv(process.env) // WS_CONNECT_*; throws on a bad value
+const connectionLimitsConfig = readConnectionLimitsEnv(process.env) // WS_CONNECT_*, WS_RESERVED_*; throws on a bad value
+// the places kept for ranked users (connectionLimits.js), as they are in effect for the admin mode, or why not
+const keptPlacesLine = keptPlacesNote(connectionLimitsConfig, adminMode(process.env))
+if (keptPlacesLine) console[keptPlacesLine.level](keptPlacesLine.message)
 // what the per-address limits (connections, uploads, wrong admin codes) take for a client's address: behind a proxy
 // that is not named here every client has the proxy's
 console.log(
@@ -224,26 +230,25 @@ fastify.register(pageRoutes, {
     url: process.env.ASSETS_BASE_URL,
   }),
   envsCode,
+  cspMode,
 })
-// where browsers post what the world page's report-only policy would have refused (cspReports.js)
-fastify.register(cspReportRoute, { clientIpHeader: uploadLimitsConfig.clientIpHeader })
+// where browsers post what the world page's policy refused, or in report mode would have refused (cspReports.js)
+fastify.register(cspReportRoute, { mode: cspMode, clientIpHeader: uploadLimitsConfig.clientIpHeader })
 if (world.assetsDir) {
   fastify.register(assetRoutes, { root: world.assetsDir })
 }
-fastify.register(ws, {
-  options: {
-    maxPayload: 65536,
-    maxFragments: 8,
-    maxBufferedChunks: 1024,
-    autoPong: false,
-    perMessageDeflate: false,
-    closeTimeout: 2000,
-  },
-})
 // per-address connection limits, checked before a connection touches the database (see connectionLimits.js)
 const connectionLimits = createConnectionLimits(connectionLimitsConfig)
-const kLease = Symbol('wsLease')
-fastify.register(worldNetwork)
+// the /ws route (wsRoute.js): the transport's options, the admission by those limits and the route. `sessions`: what
+// it asks of a session token for a place kept for ranked users, in the turn the request is admitted in
+const wsRoute = createWsRoute({
+  connectionLimits,
+  clientIpHeader: uploadLimitsConfig.clientIpHeader,
+  world,
+  sessions: { readNow: readJWTNow, claimedUserId: claimedSessionUser },
+})
+fastify.register(ws, wsRoute.options)
+fastify.register(wsRoute.register)
 
 // uploads are accepted from a connected session only: the bearer token names the user,
 // the live socket carries the rank. headers are never logged.
@@ -314,33 +319,5 @@ await startup.step(async () => {
 })
 // start-up is over: from here the exit code is the shutdown's (shutdown.js)
 startup.listening()
-
-function admitConnection(request, reply, done) {
-  if (request.ws !== true) return done()
-  const transport = request.raw.socket
-  if (transport[kLease]) return reply.code(503).header('Retry-After', '10').send()
-  const header = uploadLimitsConfig.clientIpHeader
-  const lease = connectionLimits.admit(clientIpKeys(header ? request.headers[header] : undefined, request.ip))
-  if (!lease.ok) return reply.code(503).header('Retry-After', '10').send()
-  transport[kLease] = lease
-  transport.once('close', lease.release)
-  // An abort before ws takes over must not become an unhandled transport error.
-  transport.once('error', () => transport.destroy())
-  if (transport.destroyed) lease.release()
-  done()
-}
-
-async function worldNetwork(fastify) {
-  fastify.get('/ws', { websocket: true, preValidation: admitConnection }, (ws, req) => {
-    if (req.query.v !== String(PROTOCOL_VERSION)) {
-      world.network.write(ws, writePacket('kick', 'outdated'), { name: 'kick' })
-      ws.close(1008, 'outdated')
-      return
-    }
-    // the address the connection limits counted it under: the brake on wrong admin codes uses the same key
-    const header = uploadLimitsConfig.clientIpHeader
-    world.network.onConnection(ws, req.query, clientIpKeys(header ? req.headers[header] : undefined, req.ip))
-  })
-}
 
 console.log(`server listening on port ${port}`)

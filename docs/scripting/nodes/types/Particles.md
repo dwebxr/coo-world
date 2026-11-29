@@ -27,7 +27,7 @@ The shape that particles are emitted from
 
 **Cone**: Emits from cone radius at an angle (`['cone', radius, thickness, angle]`)
 
-**Box**: Emits from box volume/edge (`['box', width, height, depth, thickness, origin('volume|edge'), spherize]`)
+**Box**: Emits from box volume/edge (`['box', width, height, depth, thickness, origin('volume|edge'), spherize]`). A `volume` box with a side of `0` has no inside: it emits from its surface whatever the thickness.
 
 **Circle**: Emits from a flat circle (`['circle', radius, thickness, spherize]`)
 
@@ -45,6 +45,8 @@ Defaults to `['cone', 1, 1, 25]`.
 Adds randomization to the initial direction of the particle emitted from a shape. Can be any number between 0 and 1. A value of `0` will add no randomization and a value of `1` means particles can potentially go in any direction.
 
 This is useful to add minor variation to particle directions with smaller values like `0.2`.
+
+A value above `1` randomizes more and one of `0` or below not at all. `NaN` becomes the default, and a value past the largest float32 (about ±3.4e38), `Infinity` included, becomes that bound. Reading the property back gives what was kept.
 
 Defaults to `0`.
 
@@ -207,7 +209,7 @@ Orbital velocity constantly applied to particles on specific axis. This can be u
 
 ### `.velocityRadial`: Number|null
 
-Radial velocity helps push particles away from the center. Optional.
+Radial velocity helps push particles away from the center. Optional. `NaN` becomes the default (`null`), and a value past the largest float32 (about ±3.4e38), `Infinity` included, becomes that bound. Reading the property back gives what was kept.
 
 ### `.rateOverDistance`: Number
 

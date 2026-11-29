@@ -19,14 +19,12 @@ import {
   sanitizeEntityAdd,
   sanitizeName,
   sanitizePlayerSelfModify,
-  sanitizePersistedApp,
   sanitizeSpawn,
   sessionAvatarRequest,
 } from '../extras/entityModifyPolicy'
 import { createRelayDrop } from '../extras/playerRelayPolicy'
 import { appChatLine, sanitizeChatMessage } from '../extras/chatPolicy'
-import { isAdminCommand, readCommandPacket } from '../extras/chatCommand'
-import { sanitizeBlueprintAdd, sanitizeBlueprintModify, WORLD_BLUEPRINT_BYTES } from '../extras/blueprintPolicy'
+import { sanitizeBlueprintAdd, sanitizeBlueprintModify } from '../extras/blueprintPolicy'
 import { previewValue } from '../extras/assetURL'
 import { isAdminOnlySettingKey, isKnownSettingKey, normalizeSettingValue } from '../extras/settingsPolicy'
 import { internalEvents } from '../extras/internalEvents'
@@ -42,7 +40,6 @@ import {
   envelopeBytes,
   fitsJoinState,
   joinStateBytes,
-  joinStateReport,
   settingsBytes,
   visitorShortfall,
 } from '../extras/joinBudget'
@@ -53,26 +50,28 @@ import * as evmGating from '../../server/evm-gating'
 import { createEvmRpcs } from '../../server/evmRpc'
 import { createEvmHoldingService, readHoldingContractsEnv } from '../../server/evmHoldings'
 import { createTipWatcher } from '../../server/evmTipWatcher'
-import { parseTipAmount, tipAmountReason } from '../extras/evmTokens'
-import { formatUnits, isTxHash } from '../extras/evmAbi'
 import { createSolanaRpc } from '../../server/solanaRpc'
 import { createTokenBalanceService } from '../../server/tokenBalance'
-import { endGrantByDecision, grantTokenRank, revokeTokenRank } from '../../server/rankGrants'
+import { endGrantByDecision } from '../../server/rankGrants'
 import { createUserRows } from '../../server/userRows'
 import { adminMode, adminWaitScale, createAdminGate } from '../../server/adminCode'
 import { createKickList, readKickEnv } from '../../server/kickList'
+import { keptPlacesInEffect, readConnectionLimitsEnv } from '../../server/connectionLimits'
 import { createActionBudgets } from '../extras/actionBudget'
 import { createPendingChanges } from '../extras/pendingChanges'
 import { eventPayload } from '../extras/eventPayload.js'
+import * as solanaWallet from '../../server/network/solanaWallet'
+import * as evmWallet from '../../server/network/evmWallet'
+import * as tips from '../../server/network/tips'
+import * as persistence from '../../server/network/persistence'
+import * as authority from '../../server/network/authority'
 
-const SAVE_INTERVAL = parseInt(process.env.SAVE_INTERVAL || '60') // seconds
 const PING_RATE = 10 // seconds
 // A player who connects again while an old connection is still registered: the old one gets one ping. Answered
 // within this time, it is a live window and the newcomer is refused; silent, it is stale and gives way.
 const TAKEOVER_PING_MS = 3000
 // how long the newcomer waits for the stale connection's cleanup (its player leaves the world)
 const TAKEOVER_CLOSE_MS = 2000
-const defaultSpawn = '{ "position": [0, 0, 0], "quaternion": [0, 0, 0, 1] }'
 
 const HEALTH_MAX = 100
 
@@ -95,6 +94,10 @@ export class ServerNetwork extends System {
     this.connecting = new Set() // user ids reserved while their connection is still being set up
     // every user id this world has issued (start-up read and new users): a new app id may not be one of them
     this.userIds = new Set()
+    // user id -> the rank stored with that user, for each user whose stored rank is builder or above: read at start
+    // (hydrate) and changed with every rank this server gives or takes (storeRank). What the door asks about places
+    // kept for ranked users (storedRankOf), without a database read
+    this.storedRanks = new Map()
     this.socketIntervalId = setInterval(() => this.checkSockets(), PING_RATE * 1000)
     this.saveTimerId = null
     this.stopping = false
@@ -167,101 +170,17 @@ export class ServerNetwork extends System {
     return this.ready
   }
 
-  async hydrate() {
-    // get spawn
-    const spawnRow = await this.db('config').where('key', 'spawn').first()
-    this.spawn = null
-    try {
-      this.spawn = sanitizeSpawn(JSON.parse(spawnRow ? spawnRow.value : defaultSpawn))
-    } catch (err) {
-      // invalid stored JSON uses the same fallback as an invalid pose
-    }
-    if (!this.spawn) {
-      this.spawn = JSON.parse(defaultSpawn)
-      this.logOnce(this, 'spawn-invalid', '[network] invalid stored spawn; using default spawn')
-    }
-    this.loadedConfig.set('spawn', JSON.stringify(this.spawn))
-    // hydrate blueprints
-    const skippedBlueprints = []
-    const skippedApps = []
-    const repairedApps = []
-    const blueprints = await this.db('blueprints')
-    for (const blueprint of blueprints) {
-      try {
-        // persisted: a stored model/script is kept whatever it holds; the loader decides what it reads (below)
-        const result = sanitizeBlueprintAdd(JSON.parse(blueprint.data), { persisted: true })
-        if (!result.ok || result.value.id !== blueprint.id) throw new Error('invalid blueprint')
-        this.world.blueprints.add(result.value)
-      } catch {
-        skippedBlueprints.push(blueprint.id)
-      }
-    }
-    // a stored model/script the loader now refuses (a local path, asset:// traversal, another scheme) is reported
-    // once per blueprint and left as it is: the app shows the crash block on the server until a builder replaces it.
-    // (only test worlds lack the loader)
-    if (typeof this.world.loader?.refusedSources === 'function') {
-      for (const item of this.world.blueprints.items.values()) {
-        const refused = this.world.loader.refusedSources(item)
-        if (!refused.length) continue
-        const id = previewValue(item.id, 16)
-        console.warn(`[network] blueprint ${id} keeps a source the server no longer loads; ${refused.join('; ')}`)
-      }
-    }
-    if (this.world.blueprints.bytes > WORLD_BLUEPRINT_BYTES) {
-      console.warn(
-        `[network] world blueprint budget exceeded at startup: bytes=${this.world.blueprints.bytes} cap=${WORLD_BLUEPRINT_BYTES}`
-      )
-    }
-    // hydrate entities
-    const entities = await this.db('entities')
-    for (const entity of entities) {
-      try {
-        const result = sanitizePersistedApp(JSON.parse(entity.data), {
-          blueprintExists: id => !!this.world.blueprints.get(id),
-        })
-        if (!result || result.data.id !== entity.id) throw new Error('invalid app')
-        this.world.entities.add(result.data, true)
-        if (result.repaired.length) repairedApps.push({ id: entity.id, fields: result.repaired })
-      } catch {
-        skippedApps.push(entity.id)
-      }
-    }
-    console.log(
-      `[network] hydration: blueprints=${blueprints.length - skippedBlueprints.length} apps=${entities.length - skippedApps.length} repaired=${repairedApps.length} skipped=${skippedBlueprints.length + skippedApps.length} skippedBlueprints=${JSON.stringify(skippedBlueprints)} skippedApps=${JSON.stringify(skippedApps)} repairedApps=${JSON.stringify(repairedApps)}`
-    )
-    // hydrate settings
-    const settingsRow = await this.db('config').where('key', 'settings').first()
-    // Before the stored settings are read: a settings row that cannot be parsed left this unset, and unset means
-    // "no code, so everyone is admin" (Settings.effectiveRank), with a code configured.
-    this.world.settings.setHasAdminCode(this.admin().mode !== 'open')
-    try {
-      const settings = JSON.parse(settingsRow?.value || '{}')
-      this.world.settings.deserialize(settings)
-      this.loadedConfig.set('settings', JSON.stringify(this.world.settings.serialize()))
-    } catch (err) {
-      console.error(err)
-    }
-    // the user ids, so that no new app takes one: an app holding the id of a user who is away would otherwise make
-    // that user's next join collide with it (ids only, about 60 bytes each in memory)
-    try {
-      for (const row of await this.db('users').select('id')) this.userIds.add(row.id)
-    } catch (err) {
-      console.error(
-        `[network] user ids could not be read (${briefError(err)}); an app that takes one is moved to a new id when that user joins`
-      )
-    }
-    // the join snapshot's world state (joinBudget.js): a world stored over the budget loads whole, is reported,
-    // and only shrinks from here. Collections are the operator's files and do not change while the server runs
-    this.settingsBytes = settingsBytes(this.world.settings.serialize())
-    this.collectionsBytes = settingsBytes(this.world.collections?.serialize() ?? [])
-    const joinReport = joinStateReport(this.world, { snapshotCap: SNAPSHOT_CAP })
-    if (joinReport) console.warn(joinReport)
-    // watch settings changes
-    this.world.settings.on('change', this.saveSettings)
-    // queue first save
-    if (SAVE_INTERVAL && !this.stopping) {
-      this.saveTimerId = setTimeout(this.save, SAVE_INTERVAL * 1000)
-    }
+  // The persistence: what loads the world at start and writes it back (the dirty marks, the save queue and its timer,
+  // the final save under its deadline, the config rows of the spawn and the settings), written in
+  // src/server/network/persistence.js as functions whose `this` is this network. Each is declared here where it was
+  // and as it was (a method stays a method, an arrow field an arrow field, with the same parameters) and hands its
+  // call on with the same arguments, so every caller finds the same members: start(), the handlers, ServerAI
+  // (markBlueprintDirty), Entities (markAppDeleted), the settings' change event (saveSettings), World.fatal and the
+  // shutdown handler (flushBeforeExit, which index.js installs before init), and the tests that replace one. Its
+  // state is still made by the constructor here. The three async ones are not wrapped in another async function: what
+  // they return is the promise of the function there, settled when it was before.
+  hydrate() {
+    return persistence.hydrate.call(this)
   }
 
   preFixedUpdate() {
@@ -537,36 +456,35 @@ export class ServerNetwork extends System {
     return performance.now() / 1000 // seconds
   }
 
+  // Who may do what: the builder check of the builder handlers, the default avatar and what a player who stops
+  // being a builder keeps, the chat commands (`/admin` among them), a change of rank, and kick and mute with the rule
+  // they share, written in src/server/network/authority.js as functions whose `this` is this network. Each is
+  // declared here where it was and as it was (a method stays a method, an arrow field an arrow field, with the same
+  // parameters) and hands its call on with the same arguments, so dispatch, the handlers that ask for a builder, the
+  // join (defaultAvatar), the token gate and the settings (dropBuilderUrls) and the tests that replace a member find
+  // the same members. The two async ones are not wrapped in another async function: what they return is the promise
+  // of the function there, settled when it was before. The admin mode and the kick list (admin, kicks) stay below:
+  // without them the class would no longer import adminCode.js and kickList.js, which would move in the server
+  // bundle's order.
   requireBuilder(socket, action) {
-    if (socket.player.isBuilder()) return true
-    this.logOnce(
-      socket,
-      `builder:${action}`,
-      `player attempted to ${action} without builder permission: ${previewValue(socket.id, 64)}`
-    )
-    return false
+    return authority.requireBuilder.call(this, socket, action)
   }
 
+  // the persistence again (src/server/network/persistence.js): the dirty marks
   markBlueprintDirty(data) {
-    const record = persistenceRecord(data)
-    this.dirtyBlueprints.set(data.id, { revision: ++this.persistenceRevision, record })
+    return persistence.markBlueprintDirty.call(this, data)
   }
 
   markAppDirty(data, change) {
-    const settled = appPersistenceData(data, change)
-    if (settled.mover || settled.uploader) return
-    const record = persistenceRecord(settled)
-    this.dirtyApps.set(settled.id, { ...this.replacementOf(settled.id), revision: ++this.persistenceRevision, record })
+    return persistence.markAppDirty.call(this, data, change)
   }
 
   markAppDeleted(id) {
-    this.dirtyApps.set(id, { ...this.replacementOf(id), revision: ++this.persistenceRevision, record: null })
+    return persistence.markAppDeleted.call(this, id)
   }
 
-  // a later change to a re-keyed app (rekeyApp) keeps the old row's removal with it until it is written
   replacementOf(id) {
-    const replaces = this.dirtyApps.get(id)?.replaces
-    return replaces === undefined ? {} : { replaces }
+    return persistence.replacementOf.call(this, id)
   }
 
   // An app that holds a joining user's id moves to a fresh id, with its blueprint, transform, pinned flag and state
@@ -636,77 +554,15 @@ export class ServerNetwork extends System {
     )
   }
 
-  save = () => {
-    clearTimeout(this.saveTimerId)
-    const promise = (this.savePromise || Promise.resolve())
-      .then(() => this.saveDirty())
-      .finally(() => {
-        if (this.savePromise !== promise) return
-        this.savePromise = null
-        if (!this.stopping) this.saveTimerId = setTimeout(this.save, SAVE_INTERVAL * 1000)
-      })
-    this.savePromise = promise
-    return promise
-  }
+  // the persistence again (src/server/network/persistence.js): the save queue and the rows it writes
+  save = () => persistence.save.call(this)
 
-  // past the final save's deadline (flushBeforeExit): no further row is started
   saveExpired() {
-    if (!this.flushExpired && this.flushDeadline && Date.now() >= this.flushDeadline) this.flushExpired = true
-    return this.flushExpired
+    return persistence.saveExpired.call(this)
   }
 
-  // Each row is its own write, as before: a row that fails stays dirty and the others are still saved. They are
-  // not grouped in transactions, because on Postgres one failing statement aborts the whole transaction (the rows
-  // after it would fail with it). better-sqlite3 runs each statement synchronously and knex settles it in a
-  // microtask, so the loop yields a turn of the event loop after every row: the deadline timer, other timers and a
-  // second signal run between rows, and the deadline is also checked by the clock before each one. On Postgres the
-  // queries are asynchronous anyway; a statement already sent finishes or is cut off by the exit.
-  // The one exception is a row that replaces another (rekeyApp): its insert and the old row's removal are one
-  // transaction where the database has them, and otherwise the insert comes first, so the app is never lost.
-  // The server's database is always knex (db.js, SQLite or Postgres), which has transactions: the path without one
-  // is for stand-in databases only (tests). An interrupted re-key there can leave the app under both ids, and
-  // nothing at start-up merges the two.
-  async saveDirty() {
-    const counts = { blueprints: 0, apps: 0, deleted: 0 }
-    const now = moment().toISOString()
-    for (const [table, dirty] of [
-      ['blueprints', this.dirtyBlueprints],
-      ['entities', this.dirtyApps],
-    ]) {
-      for (const [id, { revision, record, replaces }] of [...dirty]) {
-        if (this.saveExpired()) return
-        await new Promise(resolve => setImmediate(resolve))
-        if (this.saveExpired()) return
-        try {
-          const upsert = db =>
-            db(table)
-              .insert({ ...record, createdAt: now, updatedAt: now })
-              .onConflict('id')
-              .merge({ ...record, updatedAt: now })
-          if (record === null) {
-            await this.db(table).where('id', id).delete()
-            if (replaces !== undefined) await this.db(table).where('id', replaces).delete()
-            counts.deleted++
-          } else if (replaces !== undefined && typeof this.db.transaction === 'function') {
-            await this.db.transaction(async trx => {
-              await upsert(trx)
-              await trx(table).where('id', replaces).delete()
-            })
-            counts.apps++
-          } else {
-            await upsert(this.db)
-            if (replaces !== undefined) await this.db(table).where('id', replaces).delete()
-            counts[table === 'blueprints' ? 'blueprints' : 'apps']++
-          }
-          if (dirty.get(id)?.revision === revision) dirty.delete(id)
-        } catch (err) {
-          console.error(`[network] error saving ${table} ${id}: ${briefError(err)}`)
-        }
-      }
-    }
-    if (counts.blueprints || counts.apps || counts.deleted) {
-      console.log(`world saved (${counts.blueprints} blueprints, ${counts.apps} apps, ${counts.deleted} apps removed)`)
-    }
+  saveDirty() {
+    return persistence.saveDirty.call(this)
   }
 
   stopForFatal() {
@@ -717,105 +573,16 @@ export class ServerNetwork extends System {
     if (this.tipAnnounce?.timer) clearTimeout(this.tipAnnounce.timer)
   }
 
-  async flushBeforeExit(deadlineMs) {
-    this.stopForFatal()
-    this.flushDeadline = Date.now() + deadlineMs
-    const config = new Set()
-    for (const [key, saved] of this.loadedConfig) {
-      const data = key === 'settings' ? this.world.settings.serialize() : this.spawn
-      if (this.dirtyConfig.has(key) || JSON.stringify(data) !== saved) config.add(key)
-    }
-    // the script storage file (world.set) is written by its own queue, alongside the database writes. Its flush
-    // refuses every later world.set, and it counts as saved only if, at the very end, nothing it accepted is unwritten
-    const storage = typeof this.world.storage?.flush === 'function' ? this.world.storage : null
-    let storageSaved = !storage
-    let timer
-    const flush = async () => {
-      await Promise.all([this.savePromise, this.configPromise])
-      if (this.flushExpired) return
-      await Promise.all([
-        this.save(),
-        (async () => {
-          // Settings may have broadcast without another preFixedUpdate to emit change.
-          if (config.has('settings') && (await this.saveSettings())) config.delete('settings')
-          if (config.has('spawn') && (await this.saveConfig('spawn', this.spawn))) config.delete('spawn')
-        })(),
-      ])
-    }
-    const flushStorage = async () => {
-      if (storage) await storage.flush()
-    }
-    const incomplete = () => {
-      if (storage) storageSaved = storage.saved()
-      return (
-        this.dirtyBlueprints.size || this.dirtyApps.size || config.size || !storageSaved || this.userRows().unstored()
-      )
-    }
-    try {
-      await Promise.race([
-        // the users' rows, alongside: the writes under way are waited for, and what a failed one left unstored is
-        // tried once more (userRows.js flush). What the database still has not taken at the end is counted (users=)
-        Promise.all([flush(), flushStorage(), this.userRows().flush()]),
-        new Promise((resolve, reject) => {
-          timer = setTimeout(() => {
-            this.flushExpired = true
-            reject(new Error('save deadline exceeded'))
-          }, deadlineMs)
-        }),
-      ])
-      if (incomplete()) {
-        throw new Error('final save incomplete')
-      }
-      console.log('[network] final save complete')
-    } finally {
-      clearTimeout(timer)
-      if (incomplete()) {
-        console.error(
-          `[network] not persisted: blueprints=${JSON.stringify([...this.dirtyBlueprints.keys()])} apps=${JSON.stringify([...this.dirtyApps.keys()])} config=${JSON.stringify([...config])} users=${this.userRows().unstored()} storage=${storageSaved ? 'saved' : 'unsaved'}`
-        )
-      }
-    }
+  // the persistence again (src/server/network/persistence.js): the final save, the config rows
+  flushBeforeExit(deadlineMs) {
+    return persistence.flushBeforeExit.call(this, deadlineMs)
   }
 
   saveConfig(key, data) {
-    if (!this.loadedConfig.has(key)) {
-      // the stored row was never read (or failed to parse); keep it untouched for inspection
-      this.logOnce(this, `config-unloaded:${key}`, `[network] ${key} was not loaded; changes will not be saved`)
-      return Promise.resolve(false)
-    }
-    const value = JSON.stringify(data)
-    this.dirtyConfig.set(key, value)
-    // past the final save's deadline (saveExpired)
-    const expired = () => this.flushExpired || Date.now() >= (this.flushDeadline ?? Infinity)
-    const promise = (this.configPromise || Promise.resolve())
-      .then(async () => {
-        if (expired()) return false
-        // a turn of the event loop between queued writes, as in saveDirty: a synchronous database would otherwise
-        // run the whole queue before a timer or a signal is seen
-        await new Promise(resolve => setImmediate(resolve))
-        if (expired()) return false
-        try {
-          if (this.loadedConfig.get(key) !== value) {
-            await this.db('config').insert({ key, value }).onConflict('key').merge({ value })
-            this.loadedConfig.set(key, value)
-          }
-          if (this.dirtyConfig.get(key) === value) this.dirtyConfig.delete(key)
-          return true
-        } catch (err) {
-          this.logOnce(this, `config:${key}`, `[network] error saving ${key}: ${briefError(err)}`)
-          return false
-        }
-      })
-      .finally(() => {
-        if (this.configPromise === promise) this.configPromise = null
-      })
-    this.configPromise = promise
-    return promise
+    return persistence.saveConfig.call(this, key, data)
   }
 
-  saveSettings = () => {
-    return this.saveConfig('settings', this.world.settings.serialize())
-  }
+  saveSettings = () => persistence.saveSettings.call(this)
 
   // A joining player's record, as the join snapshot carries it and the player is added with (onConnection). Its
   // own avatar is the one part of it no step drops: a stored value longer than the policy allows (only legacy data
@@ -837,28 +604,13 @@ export class ServerNetwork extends System {
     }
   }
 
-  // the avatar of a player without one of their own, or with one they may not show: the world's, else the built-in one
+  // who may do what again (src/server/network/authority.js): the default avatar, and what a former builder keeps
   defaultAvatar() {
-    return this.world.settings.avatar?.url || 'asset://avatar.vrm'
+    return authority.defaultAvatar.call(this)
   }
 
-  // What a player may show only as a builder goes when they stop being one, whichever way that happens (an admin
-  // lowers their rank, `/admin` again, their token grant ends, the world's rank setting is lowered): a session
-  // avatar or an emote outside this world (entityModifyPolicy.js isExternalUrl), unless a server script chose it for
-  // this player, and a stored avatar outside this world, which shows as the world's default from here on, as it
-  // does at a join (the database keeps it). Everyone, the player included, is told in an entityModified packet, as
-  // of any other change to the player. A player who is still a builder keeps everything.
   dropBuilderUrls(player) {
-    if (!player?.isPlayer || player.destroyed || player.isBuilder()) return
-    const assetsUrl = process.env.ASSETS_BASE_URL
-    const { sessionAvatar, emote, avatar } = player.data
-    const change = {}
-    if (isExternalUrl(sessionAvatar, assetsUrl) && sessionAvatar !== player.scriptAvatar) change.sessionAvatar = null
-    if (isExternalUrl(emote, assetsUrl) && player.scriptEmotes?.has(emote) !== true) change.e = null
-    if (isExternalUrl(avatar, assetsUrl)) change.avatar = this.defaultAvatar()
-    if (!Object.keys(change).length) return
-    player.modify(change)
-    this.send('entityModified', { id: player.data.id, ...change })
+    return authority.dropBuilderUrls.call(this, player)
   }
 
   // The join snapshot. Every value from the environment is the one the server uses: the upload size as the number
@@ -934,9 +686,28 @@ export class ServerNetwork extends System {
   // A rank an admin (or the admin code) decided for a player, in the turn in which the player was given it. It is
   // the user's rank for this server from here on, so a token grant of the session is over now (rankGrants.js), and
   // the user's row is to hold it (userRows.js). Whether and when the write lands changes nothing in the session.
+  // The list of stored ranks (storedRankOf) takes it in the same turn, whether or not the write lands: as the row
+  // does for a join (userRows.js), what this server decided holds for it from the decision on.
   storeRank(player, rank) {
     endGrantByDecision({ player, wallets: solanaGating })
     this.userRows().intend(player.data.id, { rank })
+    if (rank >= Ranks.BUILDER) this.storedRanks.set(player.data.id, rank)
+    else this.storedRanks.delete(player.data.id)
+  }
+
+  // The rank stored with user `id` as this server knows it (the list above): its row's at start-up, or the last one
+  // this server gave or took since. A rank edited in the database while the server runs is not seen here until a
+  // restart. Visitor for anything else, an id that is not a string included. Never the session's rank (a token's
+  // grant, the world's rank setting, admin for everyone where admin is open to all).
+  storedRankOf(id) {
+    return this.storedRanks.get(id) ?? Ranks.VISITOR
+  }
+
+  // The places kept for ranked users (connectionLimits.js: WS_RESERVED_SOCKETS and WS_RESERVED_RANK), as they are
+  // in effect for this world's admin mode, made from the environment on first use: { places, rank }, places 0 where
+  // there are none (not configured, or admin open to all). The door (wsRoute.js) and onConnection read it.
+  keptPlaces() {
+    return (this.keptPlaceState ??= keptPlacesInEffect(readConnectionLimitsEnv(process.env), this.admin().mode))
   }
 
   // The world's admin mode and the brake on `/admin` codes (adminCode.js), made from the environment on first use:
@@ -963,7 +734,10 @@ export class ServerNetwork extends System {
 
   // `origin`: the connection's address key and its wider networks (clientIpKeys), for the brake on admin codes and
   // for a kick that holds new users at its address
-  async onConnection(ws, params, origin) {
+  // `rankedUser`: the user id the door let in on a place kept for ranked users (wsRoute.js), null for any other
+  // connection. Such a connection joins only as that user, whose row (with what this server decided over it,
+  // userRows.js) has the kept places' rank: otherwise it is refused (kick `player_limit`) before a user is made for it
+  async onConnection(ws, params, origin, { rankedUser = null } = {}) {
     // still loading (start): the user ids and the join-state accounting are not complete yet
     if (this.stopping || this.starting) return ws.close()
     let cancelled = false
@@ -974,6 +748,7 @@ export class ServerNetwork extends System {
     //   user, whose one place it shares with that user's other connections (registered, being replaced, or joining
     //   too), or `{ user: null }`, a place of its own. A join is counted as a socket only once registered, after waits
     //   on the database and the voice token: without a place held meanwhile, joins arriving together all found room.
+    //   `ranked`: taken with the room kept for ranked users (takePlace's `listed`).
     // - `reserved`, its user id against a second join of the same user (`connecting`).
     let place = null
     let reserved = null
@@ -987,18 +762,33 @@ export class ServerNetwork extends System {
       // what this server decided for the user's row was kept while the join could still need it (userRows.js)
       if (id !== null) this.userRows().sweep(id)
     }
+    // The places kept for ranked users (connectionLimits.js), and whether user `id` is one they are for by the list
+    // of stored ranks (storedRankOf): asked before the database is read, and asked of the row once it is (below)
+    const kept = this.keptPlaces()
+    const isListed = id => kept.places > 0 && this.storedRankOf(id) >= kept.rank
     // Takes the place of user `id` (null: a place of its own), giving back the one held before. A user who has a
     // place already shares it, whatever the limit; otherwise the limit is asked here, with no wait between the
     // question and the taking. The limit is asked only when a place is taken: a limit lowered while joins are being
     // set up does not turn away those that hold one.
-    const takePlace = id => {
+    // `listed`: the user is one the places kept for ranked users are for, by the list of stored ranks (below), and
+    // the limit is playerLimit plus those places. Said once per user id when one of them is taken.
+    const takePlace = (id, listed = false) => {
       releasePlace()
       const shared = id !== null && (this.sockets.has(id) || !!this.joining?.has(id))
       const limit = this.world.settings.playerLimit
-      if (!shared && isNumber(limit) && limit > 0 && this.playersPresent() >= limit) return false
+      const limited = !shared && isNumber(limit) && limit > 0
+      const room = listed ? kept.places : 0
+      if (limited && this.playersPresent() >= limit + room) return false
+      if (limited && this.playersPresent() >= limit) {
+        this.logOnce(
+          this,
+          `kept-place:${id}`,
+          `[network] ${previewValue(id, 64)} (stored rank ${this.storedRankOf(id)}) was let past playerLimit (${limit}) on a place kept for ranked users (${this.playersPresent() - limit + 1} of ${room} in use)`
+        )
+      }
       if (id === null) this.arriving = (this.arriving ?? 0) + 1
       else (this.joining ??= new Map()).set(id, (this.joining.get(id) ?? 0) + 1)
-      place = { user: id }
+      place = { user: id, ranked: listed }
       return true
     }
     // Run when the join ends (the finally below: registered, refused or failed) and when its connection closes, which
@@ -1027,7 +817,7 @@ export class ServerNetwork extends System {
         this.write(ws, writePacket('kick', 'player_limit'), { name: 'kick' })
         ws.close()
       }
-      if (!takePlace(auth?.userId ?? null)) return refuseFull()
+      if (!takePlace(auth?.userId ?? null, isListed(auth?.userId))) return refuseFull()
 
       // A kicked user waits (kickList.js): told so and closed, with nothing added or announced. Asked where the
       // user is first known, and once more after the join's last wait (below)
@@ -1074,9 +864,27 @@ export class ServerNetwork extends System {
           }
         }
       }
+      // The rank stored with the user, as this server means it: the row read above, with what this server decided
+      // over it and may not have stored yet (userRows.js). The places kept for ranked users answer to it: the door
+      // and the place above asked the list of stored ranks.
+      const stored = user ? (this.userRows().intended(user.id)?.rank ?? user.rank) : null
+      // A connection the door let in on a kept place is that user's with that rank, or it is refused here: before a
+      // new user is made for it or it takes a place as anyone's (a kept place never makes a new user). Said once per
+      // user id.
+      if (rankedUser !== null && !(user?.id === rankedUser && stored >= kept.rank)) {
+        this.logOnce(
+          this,
+          `kept-refused:${rankedUser}`,
+          `[network] a connection let in through a place kept for ranked users is not one: ${user?.id === rankedUser ? `${previewValue(rankedUser, 64)} has a stored rank of ${stored}` : `its session token brought no user row of ${previewValue(rankedUser, 64)}`}; refused`
+        )
+        return refuseFull()
+      }
       // A token whose user row is gone makes a new user (below), not the one the token names: the place held so far is
       // that user's, and the new one needs a place of its own (the limit is asked again)
       if (place.user !== (user?.id ?? null) && !takePlace(user?.id ?? null)) return refuseFull()
+      // A place taken with the kept room for a user whose row does not have the kept places' rank (the list said
+      // otherwise): taken again as anyone's, which the limit may refuse
+      if (place.ranked && !(stored >= kept.rank) && !takePlace(user.id)) return refuseFull()
       if (!user) {
         // no valid session token: a new user. Where an admin's kick holds new users at this address, it waits
         // before a row is made for it
@@ -1289,9 +1097,15 @@ export class ServerNetwork extends System {
     this.send('chatAdded', message, socket.id, { skippable: true })
   }
 
-  // a client script's broadcast world.chat(): relayed as that app's line. Only the text and a display name come
-  // from the packet (through the script chat rules); the kind, the missing player id and the app's name (from the
-  // server's blueprint) are the server's. Any visitor may send it, since client scripts run in visitors' browsers
+  // appChat: what a client script's broadcast world.chat() sends, and what any connection can send naming any app of
+  // the world (client scripts run in visitors' browsers: the server cannot tell one from a modified client). Relayed
+  // as that app's line: only the text and a display name come from the packet (through the script chat rules); the
+  // kind, the missing player id and the app's name are the server's. The name is the one of the blueprint record the
+  // app names when the line arrives (the app's own build may not have loaded it yet, or may still hold an older
+  // one); it says nothing of which script, or which version of it, sent the line. The line also says whose
+  // connection relayed it: `via`, the id and the name this connection's player has here, never anything of the
+  // packet (its own `via` or any other field is not read). An attribution, not an authentication: the name is the
+  // one the visitor chose (chatPolicy.js CHAT_KINDS)
   onAppChat = async (socket, data, meta) => {
     if (!isObject(data) || Array.isArray(data) || typeof data.id !== 'string') {
       return this.logOnce(
@@ -1308,7 +1122,7 @@ export class ServerNetwork extends System {
         `onAppChat: no such app from ${socket.id} (further ones are not logged)`
       )
     }
-    const line = appChatLine(data.body, data.from, entity.blueprint?.name)
+    const line = appChatLine(data.body, data.from, this.world.blueprints.get(entity.data.blueprint)?.name)
     if (!line) {
       return this.logOnce(
         socket,
@@ -1319,876 +1133,125 @@ export class ServerNetwork extends System {
     // a client script speaking through the player's connection: a budget of its own, and nothing said to a player
     // who typed nothing
     if (!this.spend(socket, 'appChat', meta)) return
-    const message = { id: uuid(), ...line, createdAt: moment().toISOString() }
+    const player = socket.player.data
+    const message = {
+      id: uuid(),
+      ...line,
+      via: { id: player.id, name: player.name },
+      createdAt: moment().toISOString(),
+    }
     this.world.chat.add(message, false)
     this.send('chatAdded', message, socket.id, { skippable: true })
   }
 
-  onCommand = async (socket, data, meta) => {
-    // (a list of words as a chat line can hold them: chatCommand.js)
-    const command = isObject(data) ? readCommandPacket(data) : null
-    if (!command) return
-    const { args } = command
-    // handle slash commands
-    const player = socket.player
-    const playerId = player.data.id
-    const [cmd, arg1] = args
-    // The admin command (chatCommand.js, as the client decides it): it is never handed on as a command event (the
-    // code is in it). A wrong code is answered and, past a few, slowed down (adminCode.js); this socket's line only,
-    // never a broadcast.
-    const adminCommand = isAdminCommand(args)
-    // A command is a line a person types: two a second, with a few at once (actionBudget.js). The admin command is
-    // not counted here: its attempts have a brake of their own (adminCode.js), which must see every one of them.
-    if (!adminCommand && !this.spend(socket, 'command', meta, 'You are sending commands too fast.')) return
-    if (adminCommand) {
-      const attempt = this.admin().gate.attempt(
-        { socket, user: player.data.userId, address: socket.addressKey, parents: socket.addressParents },
-        arg1
-      )
-      if (!attempt.ok && attempt.tell) {
-        socket.send('chatAdded', {
-          id: uuid(),
-          kind: 'system',
-          from: null,
-          fromId: null,
-          body: attempt.reason === 'wrong' ? 'Wrong admin code.' : 'Too many attempts. Try again later.',
-          createdAt: moment().toISOString(),
-        })
-      }
-      if (attempt.reason === 'closed') {
-        socket.send('kick', 'admin_attempts')
-        socket.disconnect()
-        return
-      }
-      // The right code clears its own brake, so a holder could turn admin on and off without end: each turn is a
-      // rank written to everyone and to the database, and is counted with the other changes of rank.
-      if (attempt.ok && !this.spend(socket, 'moderation', meta, 'You are changing ranks too fast.')) return
-      if (attempt.ok) {
-        const id = player.data.id
-        const granted = !player.isAdmin()
-        let rank
-        if (granted) {
-          rank = Ranks.ADMIN
-        } else {
-          rank = Ranks.VISITOR
-        }
-        player.rankRevision++
-        player.modify({ rank })
-        this.send('entityModified', { id, rank })
-        this.dropBuilderUrls(player)
-        socket.send('chatAdded', {
-          id: uuid(),
-          kind: 'system',
-          from: null,
-          fromId: null,
-          body: granted ? 'Admin granted!' : 'Admin revoked!',
-          createdAt: moment().toISOString(),
-        })
-        this.storeRank(player, rank)
-      }
-    }
-    if (cmd === 'name') {
-      const name = sanitizeName(arg1)
-      // A name is written to everyone and to the database: one every two seconds, with a few at once. The name
-      // the player has already is answered and changes nothing.
-      const changed = !!name && name !== player.data.name
-      if (changed && !this.spend(socket, 'identity', meta, 'You are changing your name too fast.')) return
-      if (name) {
-        const id = player.data.id
-        const userId = player.data.userId
-        if (changed) {
-          player.data.name = name
-          player.modify({ name })
-          this.send('entityModified', { id, name })
-        }
-        socket.send('chatAdded', {
-          id: uuid(),
-          kind: 'system',
-          from: null,
-          fromId: null,
-          body: `Name set to ${name}!`,
-          createdAt: moment().toISOString(),
-        })
-        if (changed) this.userRows().intend(userId, { name })
-      }
-    }
-    if (cmd === 'spawn') {
-      const op = arg1
-      this.onSpawnModified(socket, op, meta)
-    }
-    if (cmd === 'chat') {
-      const op = arg1
-      if (op === 'clear' && socket.player.isBuilder()) {
-        this.world.chat.clear(true)
-      }
-    }
-    if (cmd === 'server') {
-      const op = arg1
-      // process figures are for builders; a visitor's /server stats is ignored like any other unknown command
-      if (op === 'stats' && socket.player.isBuilder()) {
-        const send = body => {
-          socket.send('chatAdded', {
-            id: uuid(),
-            kind: 'system',
-            from: null,
-            fromId: null,
-            body,
-            createdAt: moment().toISOString(),
-          })
-        }
-        const stats = await this.world.monitor.getStats()
-        send(`CPU: ${stats.currentCPU.toFixed(3)}%`)
-        send(
-          `Memory: ${stats.currentMemory} / ${stats.maxMemory} MB (${((stats.currentMemory / stats.maxMemory) * 100).toFixed(1)}%)`
-        )
-      }
-    }
-    // emit event for all except admin
-    if (!adminCommand) {
-      // the shape a client script gets from Chat.command (the server's event used to carry `args` alone)
-      this.world.events.emit('command', eventPayload({ playerId, cmd: command.cmd, value: command.value, args }))
-    }
-  }
+  // who may do what again (src/server/network/authority.js): the commands, a change of rank, kick and mute
+  onCommand = (socket, data, meta) => authority.onCommand.call(this, socket, data, meta)
 
-  onModifyRank = async (socket, data, meta) => {
-    if (!socket.player.isAdmin()) return
-    if (!isObject(data)) return
-    const { playerId, rank } = data
-    if (!playerId) return
-    if (rank !== Ranks.VISITOR && rank !== Ranks.BUILDER && rank !== Ranks.ADMIN) return
-    const player = this.world.entities.get(playerId)
-    if (!player || !player.isPlayer) return
-    // Where no admin code is set (`locked`), nobody becomes admin by typing one: an admin who lowers their own rank
-    // has no way back but an edit of the database. That is refused, as a guard against a slip of the hand, and no
-    // more than that: an admin can still lower every other admin, and two can lower each other.
-    if (player === socket.player && rank < Ranks.ADMIN && this.admin().mode === 'locked') {
-      socket.send('chatAdded', {
-        id: uuid(),
-        kind: 'system',
-        from: null,
-        fromId: null,
-        body: 'This world has no admin code: you could not become admin again. Your rank was not changed.',
-        createdAt: moment().toISOString(),
-      })
-      return
-    }
-    // a rank is written to everyone and to the database: counted with kicks and mutes, once it is one that is made
-    if (!this.spend(socket, 'moderation', meta, 'You are changing ranks too fast.')) return
-    player.rankRevision++
-    player.modify({ rank })
-    this.send('entityModified', { id: playerId, rank })
-    this.dropBuilderUrls(player)
-    this.storeRank(player, rank)
-  }
+  onModifyRank = (socket, data, meta) => authority.onModifyRank.call(this, socket, data, meta)
 
-  // The player a kick or a mute names, when the sender may: a player here (an app's id named none, and passed the
-  // rank comparison this replaces, since an app has no rank), outranked by the sender. Ranks are compared as the
-  // players pane compares them (playerRanks.outranks: the rank of the session, a token's grant included, and the
-  // world's): admins over builders and visitors, builders over visitors. Where everyone is an admin (a world open
-  // to all) nobody outranks anybody, so nobody kicks or mutes.
   moderated(socket, playerId) {
-    const player = this.world.entities.getPlayer(playerId)
-    if (!player || !socket.player.outranks(player)) return null
-    return player
+    return authority.moderated.call(this, socket, playerId)
   }
 
-  // The kicked player is told, closed, and kept out for a while (kickList.js: that user id, and with
-  // KICK_BY_ADDRESS new users from its address when an admin kicks). Its client leaves the voice room on the kick
-  // and every other client drops its voice and screen with the player (ClientLiveKit).
-  onKick = (socket, playerId, meta) => {
-    const player = this.moderated(socket, playerId)
-    if (!player) return
-    const tSocket = this.sockets.get(playerId)
-    if (!tSocket) return
-    // counted with mutes and ranks, once it is a kick that is made
-    if (!this.spend(socket, 'moderation', meta)) return
-    this.kicks().add({ userId: playerId, addressKey: tSocket.addressKey, byAdmin: socket.player.isAdmin() })
-    console.log(
-      `[network] ${previewValue(socket.id, 64)} kicked ${previewValue(playerId, 64)}` +
-        (this.kicks().minutes ? `: kept out for ${this.kicks().minutes} min` : '')
-    )
-    tSocket.send('kick', 'moderation')
-    tSocket.disconnect()
-  }
+  onKick = (socket, playerId, meta) => authority.onKick.call(this, socket, playerId, meta)
 
-  onMute = (socket, data, meta) => {
-    if (!isObject(data) || typeof data.muted !== 'boolean') return
-    const player = this.moderated(socket, data.playerId)
-    if (!player) return
-    // a mute is written to everyone; the players pane shows the state the server has, so a dropped one is seen
-    if (!this.spend(socket, 'moderation', meta)) return
-    this.world.livekit.setMuted(data.playerId, data.muted)
-  }
+  onMute = (socket, data, meta) => authority.onMute.call(this, socket, data, meta)
 
+  // The Solana wallet (the token gate): written in src/server/network/solanaWallet.js, as functions whose `this` is
+  // this network. Each is declared here as it was before it moved (a method stays a method, an arrow field an arrow
+  // field, with the same parameters) and hands its call on with the same arguments, so dispatch, the tests that
+  // replace a member and every other caller find the same members. The four async ones are not wrapped in another
+  // async function: what they return is the promise of the function there, settled when it was before.
   invalidateWallet(socket, { clearVerified }) {
-    const state = socket.wallet
-    state.generation++
-    state.challenge = null
-    state.pendingBalance = null
-    if (clearVerified) state.verified = null
+    return solanaWallet.invalidateWallet.call(this, socket, { clearVerified })
   }
 
   current(socket, generation, player) {
-    return (
-      this.sockets.get(socket.id) === socket &&
-      !socket.disconnected &&
-      !this.stopping &&
-      !this.world.fatalError &&
-      socket.wallet.generation === generation &&
-      socket.player === player
-    )
+    return solanaWallet.current.call(this, socket, generation, player)
   }
 
-  onRequestBuilderNonce = (socket, data) => {
-    if (this.stopping || this.world.fatalError) return
-    if (!solanaGating.TOKEN_GATING_ENABLED || !isObject(data) || Array.isArray(data)) return
-    const { walletAddress, attempt } = data
-    if (!solanaGating.isWalletAddress(walletAddress) || !solanaGating.isWalletRequestId(attempt)) return
-    const state = socket.wallet
-    if (!this.current(socket, state.generation, socket.player)) return
-    const now = Date.now()
-    const retryAfterMs = solanaGating.CHALLENGE_COOLDOWN_MS - (now - state.lastChallengeAt)
-    if (retryAfterMs > 0) {
-      if (!state.challengeCooldownReplied) {
-        state.challengeCooldownReplied = true
-        socket.send('builderNonce', { attempt, retryAfterMs })
-      }
-      return
-    }
-    const wasVerified = !!state.verified
-    this.invalidateWallet(socket, { clearVerified: true })
-    if (wasVerified) socket.send('walletStatus', { verified: false })
-    // a new sign-in takes the verification away, and the grant made on it goes with it: the rank used to stay
-    // with a session that no longer had a verified wallet. A request refused by the cooldown above changes nothing
-    this.endTokenGrant(socket, 'Signing in with a wallet again: builder access removed until the wallet is verified.')
-    state.lastChallengeAt = now
-    state.challengeCooldownReplied = false
-    const challenge = solanaGating.buildChallenge(walletAddress, solanaGating.WALLET_HOST, now, solanaGating.WALLET_URI)
-    state.challenge = { ...challenge, attempt }
-    socket.send('builderNonce', { attempt, nonce: challenge.nonce, message: challenge.message })
+  onRequestBuilderNonce = (socket, data) => solanaWallet.onRequestBuilderNonce.call(this, socket, data)
+
+  onRequestBuilderByToken = (socket, data) => solanaWallet.onRequestBuilderByToken.call(this, socket, data)
+
+  checkBuilderBalance(socket, notifyInsufficient) {
+    return solanaWallet.checkBuilderBalance.call(this, socket, notifyInsufficient)
   }
 
-  onRequestBuilderByToken = async (socket, data) => {
-    if (this.stopping || this.world.fatalError) return
-    if (!solanaGating.TOKEN_GATING_ENABLED || !isObject(data) || Array.isArray(data) || !socket.player) return
-    const { walletAddress, signature, nonce, attempt } = data
-    if (!walletAddress || !signature || !nonce) {
-      return this.logOnce(
-        socket,
-        'builder-token-invalid',
-        'Invalid builder token request (missing walletAddress/signature/nonce)'
-      )
-    }
-    if (!solanaGating.isWalletRequestId(attempt) || !solanaGating.isWalletNonce(nonce)) return
-    const player = socket.player
-    const state = socket.wallet
-    if (!this.current(socket, state.generation, player)) return
-    const challenge = state.challenge
-    // An obsolete packet cannot consume the current attempt or produce another failure reply.
-    if (!challenge || challenge.nonce !== nonce || challenge.attempt !== attempt) return
-    state.challenge = null
-    const result = solanaGating.checkChallenge(challenge, { walletAddress, signature, nonce }, Date.now())
-    if (!result.ok) {
-      this.invalidateWallet(socket, { clearVerified: true })
-      socket.send('walletStatus', { verified: false, attempt })
-      socket.send('chatAdded', {
-        id: uuid(),
-        kind: 'system',
-        body: 'Wallet verification failed.',
-        createdAt: moment().toISOString(),
-      })
-      return
-    }
-    state.verified = walletAddress
-    socket.send('walletStatus', { verified: true, wallet: walletAddress, attempt })
-    if (player.data.rank >= Ranks.BUILDER) return
-    await this.checkBuilderBalance(socket, true)
-  }
+  onRequestBuilderRecheck = (socket, data) => solanaWallet.onRequestBuilderRecheck.call(this, socket, data)
 
-  async checkBuilderBalance(socket, notifyInsufficient) {
-    const player = socket.player
-    const { generation, verified: walletAddress } = socket.wallet
-    // checked here, where the grant is made, and not only where the setting is read: with an amount of 0 a known
-    // balance of 0 (a wallet without a token account) would be enough. The chain is not asked
-    const required = solanaGating.REQUIRED_TOKEN_AMOUNT
-    if (!(Number.isFinite(required) && required > 0)) {
-      if (notifyInsufficient) {
-        socket.send('chatAdded', {
-          id: uuid(),
-          kind: 'system',
-          body: 'Wallet verified. Builder access by token is not set up in this world.',
-          createdAt: moment().toISOString(),
-        })
-      }
-      return
-    }
-    const revision = player.rankRevision
-    let result = { known: false }
-    try {
-      result = await this.tokenBalanceService.get(walletAddress, { fresh: true })
-    } catch {
-      // The production service resolves unknown; an injected service may reject.
-    }
-    if (!this.current(socket, generation, player) || player.rankRevision !== revision) return
-    if (!(player.data.rank < Ranks.BUILDER)) return
-    let body
-    if (result.known && result.balance >= required) {
-      if (!grantTokenRank({ socket, player, walletAddress, wallets: solanaGating })) return
-      const rank = Ranks.BUILDER
-      player.rankRevision++
-      player.modify({ rank })
-      this.send('entityModified', { id: player.data.id, rank })
-      body = `Token verified! Builder access granted (${Number(result.balance).toLocaleString()} tokens)`
-    } else if (result.known && result.balance < required) {
-      if (!notifyInsufficient) return
-      body = `Builder access requires ${required.toLocaleString()} tokens (current: ${Number(result.balance).toLocaleString()})`
-    } else {
-      body = 'Could not check your balance. Press refresh in a moment.'
-    }
-    socket.send('chatAdded', { id: uuid(), kind: 'system', body, createdAt: moment().toISOString() })
-  }
+  onTokenBalanceRequest = (socket, data) => solanaWallet.onTokenBalanceRequest.call(this, socket, data)
 
-  onRequestBuilderRecheck = async (socket, data) => {
-    if (this.stopping || this.world.fatalError) return
-    if (!solanaGating.TOKEN_GATING_ENABLED || !isObject(data) || Array.isArray(data) || Object.keys(data).length) return
-    const player = socket.player
-    const state = socket.wallet
-    if (!player || !state.verified || !(player.data.rank < Ranks.BUILDER)) return
-    if (!this.current(socket, state.generation, player)) return
-    const now = Date.now()
-    if (now - state.builderRecheckAt < solanaGating.BUILDER_RECHECK_MS) return
-    state.builderRecheckAt = now
-    await this.checkBuilderBalance(socket, false)
-  }
+  onRevokeBuilderByToken = (socket, data) => solanaWallet.onRevokeBuilderByToken.call(this, socket, data)
 
-  onTokenBalanceRequest = async (socket, data) => {
-    if (this.stopping || this.world.fatalError) return
-    if (!solanaGating.TOKEN_GATING_ENABLED) return
-    if (!isObject(data) || Array.isArray(data) || !solanaGating.isWalletRequestId(data.id)) return
-    const { id } = data
-    const state = socket.wallet
-    const player = socket.player
-    if (!this.current(socket, state.generation, player)) return
-    const bucket = state.balanceBucket
-    const now = Date.now()
-    bucket.tokens = Math.min(3, bucket.tokens + Math.max(0, now - bucket.at) / 2000)
-    bucket.at = now
-    if (bucket.tokens < 1) return
-    bucket.tokens--
-    if (state.pendingBalance) return
-    if (!state.verified) {
-      socket.send('tokenBalance', { id, verified: false, known: false, balance: 0 })
-      return
-    }
-    const { generation, verified: wallet } = state
-    const pending = { id }
-    state.pendingBalance = pending
-    let result = { known: false }
-    try {
-      try {
-        result = await this.tokenBalanceService.get(wallet)
-      } catch {
-        // Operational failures still produce a bounded unknown answer.
-      }
-      if (!this.current(socket, generation, player) || state.verified !== wallet) return
-      socket.send('tokenBalance', {
-        id,
-        verified: true,
-        known: result.known,
-        balance: result.known ? result.balance : 0,
-      })
-    } finally {
-      if (state.pendingBalance === pending) state.pendingBalance = null
-    }
-  }
-
-  onRevokeBuilderByToken = (socket, data) => {
-    if (this.stopping || this.world.fatalError) return
-    if (!solanaGating.TOKEN_GATING_ENABLED || !isObject(data) || Array.isArray(data) || Object.keys(data).length) return
-    const state = socket.wallet
-    const changed = !!(state.verified || state.challenge)
-    this.invalidateWallet(socket, { clearVerified: true })
-    if (!this.current(socket, state.generation, socket.player)) return
-    if (changed) socket.send('walletStatus', { verified: false })
-    this.endTokenGrant(socket, 'Wallet disconnected: builder access removed.')
-  }
-
-  // takes back a builder rank that was granted for a token balance in this session, and says so to that player.
-  // A rank that is stored (given by an admin, or by the admin code) is not a grant and is left alone
   endTokenGrant(socket, body) {
-    const player = socket.player
-    if (!player) return false
-    if (!(player.data.rank === Ranks.BUILDER && player.tokenGrantedRank)) return false
-    const rank = Ranks.VISITOR
-    player.rankRevision++
-    player.modify({ rank })
-    revokeTokenRank({ socket, player, wallets: solanaGating })
-    this.send('entityModified', { id: player.data.id, rank })
-    this.dropBuilderUrls(player)
-    socket.send('chatAdded', { id: uuid(), kind: 'system', body, createdAt: moment().toISOString() })
-    return true
+    return solanaWallet.endTokenGrant.call(this, socket, body)
   }
 
-  // EVM (SIWE) の所有証明。Solana の socket.wallet とは世代もクールダウンも独立させ、互いの試行を取り消さない。
-  // 検証はランクを変えない (P1)
+  // The EVM wallet (the sign-in with an Ethereum account, and the holdings a server script reads) and the tips:
+  // written in src/server/network/evmWallet.js and src/server/network/tips.js, as functions whose `this` is this
+  // network. Each is declared here where it was and as it was (a method stays a method, an arrow field an arrow
+  // field, with the same parameters) and hands its call on with the same arguments, so dispatch, the tests that
+  // replace a member and every other caller (onDisconnect, a watched tip's end, a script's player.getEvmHolding) find
+  // the same members; the two files call each other through this network, as the members did. The two async ones are
+  // not wrapped in another async function: what they return is the promise of the function there, settled when it
+  // was before.
   invalidateEvmWallet(socket, { clearVerified }) {
-    const state = socket.evmWallet
-    const wasVerified = clearVerified && !!state.verified
-    state.generation++
-    state.challenge = null
-    if (clearVerified) {
-      state.verified = null
-      state.verifiedContract = false
-    }
-    // チケットは捨てない: 送金の途中でウォレットが切り替わると、取り下げが tx の報告より先に届く。
-    // チケットの送り手 (from) は発行時にこの接続で検証済みで変わらず、確定はその from のログでしか起きない
-    if (!wasVerified) return
-    // 検証が消えたら投げゼニの受け取りも止め (他の人の一覧から Tip を消す)、スクリプトにも知らせる
-    const player = socket.player
-    if (state.receiveTips) {
-      state.receiveTips = false
-      if (player?.data.evmTips) {
-        player.modify({ evmTips: false })
-        this.send('entityModified', { id: player.data.id, evmTips: false })
-      }
-    }
-    if (player) this.world.events?.emit('evmWallet', Object.freeze({ playerId: player.data.id, verified: false }))
+    return evmWallet.invalidateEvmWallet.call(this, socket, { clearVerified })
   }
 
   currentEvm(socket, generation, player) {
-    return (
-      this.sockets.get(socket.id) === socket &&
-      !socket.disconnected &&
-      !this.stopping &&
-      !this.world.fatalError &&
-      socket.evmWallet?.generation === generation &&
-      socket.player === player
-    )
+    return evmWallet.currentEvm.call(this, socket, generation, player)
   }
 
-  onRequestEvmNonce = (socket, data) => {
-    if (this.stopping || this.world.fatalError) return
-    if (!evmGating.EVM_ENABLED || !isObject(data) || Array.isArray(data)) return
-    const { address, attempt } = data
-    if (!evmGating.isEvmAddress(address) || evmGating.isZeroAddress(address) || !evmGating.isWalletRequestId(attempt))
-      return
-    const state = socket.evmWallet
-    if (!state || !this.currentEvm(socket, state.generation, socket.player)) return
-    const now = Date.now()
-    const retryAfterMs = evmGating.CHALLENGE_COOLDOWN_MS - (now - state.lastChallengeAt)
-    if (retryAfterMs > 0) {
-      if (!state.challengeCooldownReplied) {
-        state.challengeCooldownReplied = true
-        socket.send('evmNonce', { attempt, retryAfterMs })
-      }
-      return
-    }
-    const wasVerified = !!state.verified
-    this.invalidateEvmWallet(socket, { clearVerified: true })
-    if (wasVerified) socket.send('evmWalletStatus', { verified: false })
-    state.lastChallengeAt = now
-    state.challengeCooldownReplied = false
-    const challenge = evmGating.buildEvmChallenge(address, {
-      host: evmGating.WALLET_HOST,
-      uri: evmGating.WALLET_URI,
-      chainId: evmGating.EVM_CHAIN_ID,
-      now,
-    })
-    state.challenge = { ...challenge, attempt }
-    socket.send('evmNonce', { attempt, nonce: challenge.nonce, message: challenge.message })
-  }
+  onRequestEvmNonce = (socket, data) => evmWallet.onRequestEvmNonce.call(this, socket, data)
 
-  onRequestEvmVerify = async (socket, data) => {
-    if (this.stopping || this.world.fatalError) return
-    if (!evmGating.EVM_ENABLED || !isObject(data) || Array.isArray(data) || !socket.player) return
-    const { address, signature, nonce, attempt } = data
-    if (!evmGating.isWalletRequestId(attempt) || !evmGating.isWalletNonce(nonce)) return
-    const player = socket.player
-    const state = socket.evmWallet
-    if (!state) return
-    const generation = state.generation
-    if (!this.currentEvm(socket, generation, player)) return
-    const challenge = state.challenge
-    // 古いパケットは現在の試行を消費せず、失敗の返信も出さない
-    if (!challenge || challenge.nonce !== nonce || challenge.attempt !== attempt) return
-    // await の前に使い切る (同じ nonce の二重検証を防ぐ)
-    state.challenge = null
-    const result = await evmGating.checkEvmChallenge(challenge, { address, signature, nonce }, Date.now(), {
-      verifyContract: this.evmSignatureVerifier,
-    })
-    if (!this.currentEvm(socket, generation, player)) return
-    if (!result.ok) {
-      this.invalidateEvmWallet(socket, { clearVerified: true })
-      socket.send('evmWalletStatus', { verified: false, attempt, reason: evmGating.publicReason(result.reason) })
-      return
-    }
-    state.verified = challenge.address
-    // a contract account's ownership is proven on the sign-in chain only
-    state.verifiedContract = result.contract === true
-    socket.send('evmWalletStatus', {
-      verified: true,
-      wallet: challenge.address,
-      attempt,
-      reason: 'ok',
-      // only where tips are on: whether a tip sent now would be confirmed (the form says so before it asks)
-      ...(evmGating.EVM_TIP_TOKENS.length ? { confirmsTips: this.confirmsTips() } : {}),
-    })
-    this.world.events?.emit('evmWallet', Object.freeze({ playerId: player.data.id, verified: true }))
-  }
+  onRequestEvmVerify = (socket, data) => evmWallet.onRequestEvmVerify.call(this, socket, data)
 
-  onRevokeEvmWallet = (socket, data) => {
-    if (this.stopping || this.world.fatalError) return
-    if (!evmGating.EVM_ENABLED || !isObject(data) || Array.isArray(data) || Object.keys(data).length) return
-    const state = socket.evmWallet
-    if (!state) return
-    const changed = !!(state.verified || state.challenge)
-    this.invalidateEvmWallet(socket, { clearVerified: true })
-    if (!this.currentEvm(socket, state.generation, socket.player)) return
-    if (changed) socket.send('evmWalletStatus', { verified: false })
-  }
+  onRevokeEvmWallet = (socket, data) => evmWallet.onRevokeEvmWallet.call(this, socket, data)
 
-  // 投げゼニの受け取り (オプトイン)。アドレスは配らず、真偽値 evmTips だけをプレイヤーに載せる
-  onSetEvmTipReceive = (socket, data) => {
-    if (this.stopping || this.world.fatalError) return
-    if (!evmGating.EVM_ENABLED || !evmGating.EVM_TIP_TOKENS.length) return
-    if (!isObject(data) || Array.isArray(data) || typeof data.enabled !== 'boolean' || Object.keys(data).length !== 1)
-      return
-    const state = socket.evmWallet
-    const player = socket.player
-    if (!state || !player || !this.currentEvm(socket, state.generation, player)) return
-    const enabled = data.enabled && !!state.verified
-    if (state.receiveTips === enabled) return
-    // 切替のたびに全員へ配るので、受け取りの開始はソケットあたり 1 秒に 1 回まで。
-    // やめる方は待たせない (アドレスを渡し続けないため)
-    const now = Date.now()
-    if (enabled && now - state.receiveChangedAt < evmGating.TIP_RECEIVE_COOLDOWN_MS) return
-    state.receiveChangedAt = now
-    state.receiveTips = enabled
-    player.modify({ evmTips: enabled })
-    this.send('entityModified', { id: player.data.id, evmTips: enabled })
-  }
+  // the tips (src/server/network/tips.js)
+  onSetEvmTipReceive = (socket, data) => tips.onSetEvmTipReceive.call(this, socket, data)
 
-  // Whether this world, as last observed, is confirming tips: it has a chain RPC to watch with (a watcher exists),
-  // and that RPC answered the `finalized` tag the last time it was asked (evmTipWatcher.js: while it does not, a
-  // watched tip ends `no_finality`; the watcher asks again later, and a tip sent meanwhile can still be confirmed
-  // if the RPC has recovered by then). Told to clients with the sign-in result and with each tip intent, so the
-  // form can say that the tip "may not be confirmed or announced here" before the wallet is asked. The transfer
-  // itself never depends on it.
   confirmsTips() {
-    return !!this.tipWatcher && this.tipWatcher.canConfirm()
+    return tips.confirmsTips.call(this)
   }
 
-  // 送金の意思表示 (tip intent)。受取人のアドレスは、検証済みの送り手にだけ、ここで返す。
-  // サーバーは送金を作らず預からない: 返すのは受取人の検証済みアドレスと最小単位の金額だけ
-  onRequestEvmTipIntent = (socket, data) => {
-    if (this.stopping || this.world.fatalError) return
-    if (!evmGating.EVM_ENABLED || !evmGating.EVM_TIP_TOKENS.length || !isObject(data) || Array.isArray(data)) return
-    const { id, to, token, amount } = data
-    if (!evmGating.isWalletRequestId(id) || typeof to !== 'string' || !to || to.length > 64) return
-    if (typeof token !== 'string' || typeof amount !== 'string' || amount.length > 40) return
-    const state = socket.evmWallet
-    const player = socket.player
-    if (!state || !player || !this.currentEvm(socket, state.generation, player)) return
-    // アドレス収集の摩擦: 理由を問わず 1 件ずつ消費する (3 件、10 秒に 1 件回復)
-    const bucket = state.intentBucket
-    const now = Date.now()
-    bucket.tokens = Math.min(
-      evmGating.TIP_INTENT_BURST,
-      bucket.tokens + Math.max(0, now - bucket.at) / evmGating.TIP_INTENT_REFILL_MS
-    )
-    bucket.at = now
-    const refuse = reason => socket.send('evmTipIntent', { id, ok: false, reason })
-    if (bucket.tokens < 1) return refuse('rate_limited')
-    bucket.tokens--
-    if (!state.verified) return refuse('not_verified')
-    const tip = evmGating.EVM_TIP_TOKENS.find(entry => entry.symbol === token)
-    if (!tip) return refuse('bad_token')
-    let units
-    try {
-      units = parseTipAmount(amount, tip)
-    } catch (err) {
-      return refuse(tipAmountReason(err))
-    }
-    const target = this.sockets.get(to)
-    const recipient =
-      target && target !== socket && !target.disconnected && target.evmWallet?.receiveTips
-        ? target.evmWallet.verified
-        : null
-    if (!recipient) return refuse('recipient_unavailable')
-    // 同じウォレットを別のソケットで検証していても自分宛ては出さない
-    if (evmGating.sameEvmAddress(recipient, state.verified)) return refuse('same_wallet')
-    const ticket = this.issueTipTicket(socket, {
-      from: state.verified,
-      toPlayerId: to,
-      toName: target.player?.data.name,
-      recipient,
-      token: tip,
-      units,
-    })
-    socket.send('evmTipIntent', {
-      id,
-      ok: true,
-      to,
-      recipient,
-      chainId: evmGating.EVM_CHAIN_ID,
-      token: { symbol: tip.symbol, address: tip.address, decimals: tip.decimals },
-      amount,
-      units: units.toString(),
-      ticket,
-      confirms: this.confirmsTips(),
-    })
-  }
+  onRequestEvmTipIntent = (socket, data) => tips.onRequestEvmTipIntent.call(this, socket, data)
 
-  // intent の控え (P2b)。送金後の tx の報告はこれに対してだけ受ける。受取人はソケットではなく id で持つ
   issueTipTicket(socket, data) {
-    const tickets = socket.evmWallet.tickets
-    const now = Date.now()
-    for (const [id, ticket] of tickets) {
-      if (ticket.state !== 'watching' && now - ticket.issuedAt >= evmGating.TIP_TICKET_TTL_MS) tickets.delete(id)
-    }
-    // 上限では古い未使用のものから、次に古い再提出待ちから捨てる。見張り中は捨てない (ソケットあたり 2 件まで)
-    while (tickets.size >= evmGating.TIP_TICKETS_PER_SOCKET) {
-      const all = [...tickets.values()]
-      const victim = all.find(t => t.state === 'issued') ?? all.find(t => t.state === 'retryable')
-      if (!victim) break
-      tickets.delete(victim.ticket)
-    }
-    const ticket = evmGating.createTipTicket()
-    tickets.set(ticket, { ...data, ticket, issuedAt: now, state: 'issued', retriesLeft: 1, txHash: null })
-    return ticket
+    return tips.issueTipTicket.call(this, socket, data)
   }
 
-  // 送金の tx の報告 (P2b)。チェーンで確かめ、確定したら告知と tip イベント。クライアントの申告は信じない
-  onEvmTip = (socket, data) => {
-    if (this.stopping || this.world.fatalError) return
-    if (!evmGating.EVM_ENABLED || !evmGating.EVM_TIP_TOKENS.length || !isObject(data) || Array.isArray(data)) return
-    const { ticket: id, txHash } = data
-    if (!evmGating.isTipTicket(id) || typeof txHash !== 'string' || Object.keys(data).length !== 2) return
-    const state = socket.evmWallet
-    const player = socket.player
-    if (!state || !player || !this.currentEvm(socket, state.generation, player)) return
-    const reply = (result, reason) =>
-      socket.send('evmTipStatus', { ticket: id, txHash, state: result, ...(reason ? { reason } : {}) })
-    if (!isTxHash(txHash)) return reply('failed', 'bad_tx')
-    const hash = txHash.toLowerCase()
-    const ticket = state.tickets.get(id)
-    const now = Date.now()
-    const reusable =
-      ticket?.state === 'issued' || (ticket?.state === 'retryable' && ticket.retriesLeft > 0 && ticket.txHash === hash)
-    // 無い・期限切れ・使用済み・別の tx での再提出は区別しない。今の検証状態は問わない (チケットの from で照合する)
-    if (!reusable || now - ticket.issuedAt >= evmGating.TIP_TICKET_TTL_MS) return reply('failed', 'unknown_ticket')
-    if (!this.tipWatcher) {
-      state.tickets.delete(id)
-      return reply('unverified', 'no_rpc')
-    }
-    this.pruneTipSeen(now)
-    // 数えた送金の鍵は tx と送り手 (チケットの from)。同じ tx でも送り手が違えば別の送金
-    if (this.tipSeen.has(`${hash}:${ticket.from.toLowerCase()}`)) {
-      state.tickets.delete(id)
-      return reply('failed', 'duplicate')
-    }
-    // 上限に当たってもチケットはそのまま (再提出の回数は減らさない)
-    let watchingHere = 0
-    for (const other of state.tickets.values()) if (other.state === 'watching') watchingHere++
-    // 同じ txHash ごとの上限は設けない (他人の報告で枠を埋められないように)。他人の見張りは from が違うので確定しない。
-    // TIP_WATCH_MAX is 2 x WS_MAX_SOCKETS (evm-gating.js), so with a connection limit the per-socket 2 is the limit
-    // a sender meets. Being watched is a place in the table, not a share of the chain calls
-    if (watchingHere >= evmGating.TIP_WATCH_PER_SOCKET || this.tipWatcher.size() >= evmGating.TIP_WATCH_MAX) {
-      return reply('unverified', 'busy')
-    }
-    if (ticket.state === 'retryable') ticket.retriesLeft--
-    ticket.state = 'watching'
-    ticket.txHash = hash
-    // 既読にするのは確定した時だけ (他人の txHash を先に報告されても、本人の報告は妨げられない)
-    const watching = this.tipWatcher.watch({
-      socket,
-      txHash: hash,
-      from: ticket.from,
-      recipient: ticket.recipient,
-      token: ticket.token.address,
-      units: ticket.units,
-      // not before the ticket (less the skew), and not before this process started (tipFloorSec, in init)
-      notBeforeSec: Math.max(ticket.issuedAt / 1000 - evmGating.TIP_TIME_SKEW_SEC, this.tipFloorSec),
-      isLive: () =>
-        this.sockets.get(socket.id) === socket && !socket.disconnected && !this.stopping && !this.world.fatalError,
-      onDone: result => this.onTipResult(socket, id, hash, result),
-    })
-    if (!watching) {
-      ticket.state = 'issued'
-      return reply('unverified', 'busy')
-    }
-    reply('watching')
-  }
+  onEvmTip = (socket, data) => tips.onEvmTip.call(this, socket, data)
 
   pruneTipSeen(now) {
-    for (const [key, until] of this.tipSeen) {
-      if (until > now && this.tipSeen.size <= evmGating.TIP_SEEN_MAX) break
-      this.tipSeen.delete(key)
-    }
+    return tips.pruneTipSeen.call(this, now)
   }
 
   onTipResult(socket, id, hash, result) {
-    if (this.stopping || this.world.fatalError) return
-    const tickets = socket.evmWallet?.tickets
-    const ticket = tickets?.get(id)
-    if (!ticket || ticket.state !== 'watching') return
-    let { state, reason } = result
-    if (state === 'confirmed') {
-      const now = Date.now()
-      this.pruneTipSeen(now)
-      // 同じ tx の同じ送り手の送金を別のチケットで先に確定していれば、二度目は数えない
-      const key = `${hash}:${ticket.from.toLowerCase()}`
-      if (this.tipSeen.has(key)) {
-        state = 'failed'
-        reason = 'duplicate'
-      } else {
-        this.tipSeen.set(key, now + evmGating.TIP_SEEN_TTL_MS)
-      }
-    }
-    // 確認できなかった時は 1 回だけ再提出できる (RPC が無い・送り手の離脱は除く)
-    if (state === 'unverified' && reason !== 'left' && ticket.retriesLeft > 0) ticket.state = 'retryable'
-    else tickets.delete(id)
-    if (this.sockets.get(socket.id) === socket && !socket.disconnected) {
-      socket.send('evmTipStatus', { ticket: id, txHash: hash, state, ...(reason ? { reason } : {}) })
-    }
-    if (state === 'confirmed') this.tipConfirmed(socket, ticket)
+    return tips.onTipResult.call(this, socket, id, hash, result)
   }
 
-  // 確定した投げゼニ: サーバースクリプトへ tip イベント (必ず) とワールドへの告知 (間引きあり)
   tipConfirmed(socket, ticket) {
-    const player = socket.player
-    if (!player) return
-    const { symbol, decimals } = ticket.token
-    const amount = formatUnits(ticket.units, decimals)
-    // アドレスと tx ハッシュはスクリプトに渡さない (tx ハッシュから両者のアドレスが分かる)
-    this.world.events?.emit(
-      'tip',
-      Object.freeze({
-        tipId: ticket.ticket,
-        fromPlayerId: player.data.id,
-        toPlayerId: ticket.toPlayerId,
-        token: symbol,
-        amount,
-        units: ticket.units.toString(),
-        decimals,
-        chainId: evmGating.EVM_CHAIN_ID,
-        at: Date.now(),
-      })
-    )
-    // 告知文の名前: 改行・制御文字・書式文字は空白にし、32 文字 (コードポイント) で切る
-    const shown = name => {
-      const text = String(name ?? '')
-        .replace(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu, ' ')
-        .replace(/\s+/g, ' ')
-        .trim()
-      return Array.from(text).slice(0, 32).join('') || 'Anonymous'
-    }
-    const fromName = shown(player.data.name)
-    const toName = shown(this.sockets.get(ticket.toPlayerId)?.player?.data.name ?? ticket.toName)
-    this.announceTip({
-      fromId: player.data.id,
-      toPlayerId: ticket.toPlayerId,
-      body: `${fromName} tipped ${toName} ${amount} ${symbol}`,
-      privateBody: `(only you) ${fromName} tipped you ${amount} ${symbol}`,
-    })
+    return tips.tipConfirmed.call(this, socket, ticket)
   }
 
-  // 告知は全体で 3 秒に 1 件 (バースト 3)、待ちは 20 件、同じ送り手は 30 秒に 1 回。
-  // 告知しない時は受取人にだけ知らせる (公開の告知と見分けられる文面で)
   announceTip({ fromId, toPlayerId, body, privateBody }) {
-    const announce = this.tipAnnounce
-    const now = Date.now()
-    if (announce.last.size > 256) {
-      for (const [id, at] of announce.last) if (now - at >= evmGating.TIP_ANNOUNCE_COOLDOWN_MS) announce.last.delete(id)
-    }
-    const last = announce.last.get(fromId)
-    const cooled = last === undefined || now - last >= evmGating.TIP_ANNOUNCE_COOLDOWN_MS
-    if (cooled && announce.queue.length < evmGating.TIP_ANNOUNCE_QUEUE) {
-      announce.last.set(fromId, now)
-      announce.queue.push(body)
-      this.drainTipAnnouncements()
-      return
-    }
-    const socket = this.sockets.get(toPlayerId)
-    if (socket && !socket.disconnected) {
-      socket.send('chatAdded', {
-        id: uuid(),
-        kind: 'tip',
-        from: null,
-        fromId: null,
-        body: privateBody,
-        createdAt: moment().toISOString(),
-      })
-    }
+    return tips.announceTip.call(this, { fromId, toPlayerId, body, privateBody })
   }
 
   drainTipAnnouncements() {
-    const announce = this.tipAnnounce
-    if (announce.timer || this.stopping || this.world.fatalError) return
-    const now = Date.now()
-    announce.tokens = Math.min(
-      evmGating.TIP_ANNOUNCE_BURST,
-      announce.tokens + Math.max(0, now - announce.at) / evmGating.TIP_ANNOUNCE_INTERVAL_MS
-    )
-    announce.at = now
-    while (announce.queue.length && announce.tokens >= 1) {
-      announce.tokens--
-      const body = announce.queue.shift()
-      this.world.chat.add(
-        { id: uuid(), kind: 'tip', from: null, fromId: null, body, createdAt: moment().toISOString() },
-        true
-      )
-    }
-    if (announce.queue.length) {
-      announce.timer = setTimeout(() => {
-        announce.timer = null
-        this.drainTipAnnouncements()
-      }, evmGating.TIP_ANNOUNCE_INTERVAL_MS)
-    }
+    return tips.drainTipAnnouncements.call(this)
   }
 
-  // 切断: そのソケットのチケットを捨て、送り手としての見張りを止める (結果は出さない)
   dropTipTickets(socket) {
-    const tickets = socket.evmWallet?.tickets
-    if (!tickets) return
-    tickets.clear()
-    this.tipWatcher?.cancel(job => job.socket === socket)
+    return tips.dropTipTickets.call(this, socket)
   }
 
-  // サーバースクリプトの player.getEvmHolding から呼ばれる。アドレスはスクリプトに渡さず、ここで引く。
-  // The script is not handed the address; it gets what the contract answers about it, and a contract's answer can
-  // carry the address. That is why the read is made only for a contract the operator listed (evmHoldings.js)
-  async evmHolding(playerId, spec) {
-    const socket = this.sockets.get(playerId)
-    const state = socket && !socket.disconnected ? socket.evmWallet : null
-    const address = state?.verified ?? null
-    if (!address) return { verified: false, known: false, balance: 0 }
-    // a contract account proved its ownership on the sign-in chain only: on another chain the same address may
-    // belong to someone else (a Safe with other owners), so it is not verified there
-    const provenHere = () => !state.verifiedContract || Number(spec?.chainId) === evmGating.EVM_CHAIN_ID
-    if (!provenHere()) return { verified: false, known: false, balance: 0 }
-    if (!this.evmHoldings) return { verified: true, known: false, balance: 0 }
-    // every new sign-in (even of the same address, or the same address proven another way) bumps the generation
-    const generation = state.generation
-    let result = { known: false }
-    try {
-      result = await this.evmHoldings.get(address, spec)
-    } catch {
-      // 予期しない失敗も unknown
-    }
-    // 待っている間に検証が変わったら、古い検証での結果は使わない
-    if (
-      this.sockets.get(playerId) !== socket ||
-      socket.disconnected ||
-      socket.evmWallet !== state ||
-      state.generation !== generation ||
-      state.verified !== address ||
-      !provenHere()
-    ) {
-      return { verified: false, known: false, balance: 0 }
-    }
-    const known = result?.known === true && Number.isFinite(result.balance) && result.balance >= 0
-    return { verified: true, known, balance: known ? result.balance : 0 }
+  // the EVM wallet again (src/server/network/evmWallet.js)
+  evmHolding(playerId, spec) {
+    return evmWallet.evmHolding.call(this, playerId, spec)
   }
 
   onBlueprintAdded = (socket, blueprint) => {

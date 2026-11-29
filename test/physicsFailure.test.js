@@ -1,8 +1,7 @@
 import assert from 'node:assert/strict'
 import { before, after, test } from 'node:test'
-import fs from 'node:fs'
-import vm from 'node:vm'
 import { bundleRealPhysx } from './lib/realPhysx.mjs'
+import { loadNetwork, makeNetwork } from './lib/network.mjs'
 
 let bundle, B
 before(async () => {
@@ -424,26 +423,26 @@ test('client fatal stops animation, worker and visibility restart; close cannot 
   pendingMessage()
   assert.equal(loops.length, loopCount)
   const network = new B.ClientNetwork(world)
-  network.flush = () => assert.fail('fatal close flushed queued mutations')
+  // (counted and asserted after the close, whatever the close catches)
+  let flushed = 0
+  network.flush = () => flushed++
   network.onClose(1006)
+  assert.equal(flushed, 0, 'fatal close flushed queued mutations')
 })
 
-test('fatal stop suppresses save rearming and refuses mutating packets', async t => {
-  const sourceRoot = process.env.REAL_PHYSX_SOURCE_ROOT
-  const source = fs.readFileSync(
-    sourceRoot
-      ? `${sourceRoot}/src/core/systems/ServerNetwork.js`
-      : new URL('../src/core/systems/ServerNetwork.js', import.meta.url),
-    'utf8'
-  )
-  const names = [
-    'stopForFatal',
-    'save',
-    'saveDirty',
-    'admit',
-    'enqueue',
-    'flush',
-    'flushPending',
+test('fatal stop suppresses save rearming and refuses mutating packets; a stopped network sends no waiting tip announcement and sets no timer for it', async t => {
+  // the real network (test/lib/network.mjs), against the REAL_PHYSX_SOURCE_ROOT checkout when it is set (where this
+  // test read the class from before); it saves on a timer (SAVE_INTERVAL 60), which the stop must not set again. The
+  // token gate's module and the EVM sign-in's are stand-ins (below)
+  const SOLANA = 'src/server/solana-gating.js'
+  const EVM = 'src/server/evm-gating.js'
+  const net = await loadNetwork({
+    sourceRoot: process.env.REAL_PHYSX_SOURCE_ROOT,
+    env: { SAVE_INTERVAL: 60 },
+    standIns: [SOLANA, EVM],
+  })
+  t.after(() => net.destroy())
+  const handlers = [
     'onBlueprintAdded',
     'onBlueprintModified',
     'onEntityAdded',
@@ -458,35 +457,102 @@ test('fatal stop suppresses save rearming and refuses mutating packets', async t
     'onRequestBuilderRecheck',
     'onTokenBalanceRequest',
     'onRevokeBuilderByToken',
+    'onRequestEvmNonce',
+    'onRequestEvmVerify',
+    'onRevokeEvmWallet',
+    'onSetEvmTipReceive',
+    'onRequestEvmTipIntent',
+    'onEvmTip',
   ]
-  const methods = names
-    .map(name => {
-      const method = source.match(new RegExp(`^  (?:async )?${name}(?:\\(| = )[^]*?^  }`, 'm'))?.[0]
-      assert.ok(method, name)
-      return method
+  // Once stopped, a handler returns before it touches anything: the connection, the payload and its meta, the world
+  // and the gating modules (the token gate's, the EVM sign-in's and tips') fail the test when they are read or called
+  // (and are recorded, for a handler that catches the throw), and so does a line of the network's log (a packet the
+  // flush took would be refused with one).
+  // (The class this test cut out of its file before had none of these, and a handler that went on threw there.)
+  const touched = []
+  const tripwire = label =>
+    new Proxy(function () {}, {
+      get(_, key) {
+        touched.push(`${label}.${String(key)}`)
+        throw new Error(`${label} was touched while stopping`)
+      },
+      has(_, key) {
+        touched.push(`${String(key)} in ${label}`)
+        throw new Error(`${label} was touched while stopping`)
+      },
+      apply() {
+        touched.push(`${label}()`)
+        throw new Error(`${label} was called while stopping`)
+      },
     })
-    .join('\n')
+  let stopped = false
+  // until the stop, the real module's values (init() reads its switch)
+  const gating = new Proxy(
+    {},
+    {
+      has: () => stopped,
+      get(_, key) {
+        touched.push(`solanaGating.${String(key)}`)
+        throw new Error('the token gate was read while stopping')
+      },
+    }
+  )
+  const evmGating = new Proxy(
+    {},
+    {
+      has: () => stopped,
+      get(_, key) {
+        touched.push(`evmGating.${String(key)}`)
+        throw new Error('the EVM sign-in was read while stopping')
+      },
+    }
+  )
   const timers = clock(t)
-  const Network = vm.runInNewContext(`(class { ${methods} })`, {
-    setTimeout,
-    clearTimeout,
-    clearInterval,
-    Promise,
-    Error,
-    moment: () => ({ toISOString: () => '' }),
-    SAVE_INTERVAL: 60,
+  const network = makeNetwork(t, {
+    net,
+    modules: { [SOLANA]: gating, [EVM]: evmGating },
+    log: line => touched.push(`log: ${line}`),
   })
-  const network = new Network()
   network.stopForFatal()
-  network.dirtyBlueprints = new Map()
-  network.dirtyApps = new Map()
+  stopped = true
+  network.world = tripwire('world')
   await network.save()
   assert.equal(timers.tasks.size, 0, 'the existing save does not rearm during shutdown')
   assert.equal(network.admit(), false)
   assert.equal(network.enqueue(), false)
   network.scheduler = { flush: fn => fn({}, {}) }
   network.flush()
-  for (const name of names.filter(name => name.startsWith('on'))) await network[name]()
+  // (two handlers check the payload's type first: they are given one of that type, an id and an event, which a
+  // handler that went on would look up in the world. The EVM and tip handlers check that the payload is a plain object
+  // of their fields, which a function is not: they are given one each, of the shape they take, so that a handler that
+  // went on would read on, the gating module first)
+  const payloads = {
+    onEntityRemoved: 'app',
+    onEntityEvent: ['app', 0, 'probe', null],
+    onRequestEvmNonce: { address: `0x${'12'.repeat(20)}`, attempt: 1 },
+    onRequestEvmVerify: {
+      address: `0x${'12'.repeat(20)}`,
+      signature: `0x${'ab'.repeat(65)}`,
+      nonce: 'a'.repeat(64),
+      attempt: 1,
+    },
+    onRevokeEvmWallet: {},
+    onSetEvmTipReceive: { enabled: true },
+    onRequestEvmTipIntent: { id: 1, to: 'other', token: 'JPYC', amount: '100' },
+    onEvmTip: { ticket: 'a'.repeat(32), txHash: `0x${'cd'.repeat(32)}` },
+  }
+  for (const name of handlers) {
+    await network[name](tripwire('socket'), payloads[name] ?? tripwire('data'), tripwire('meta'))
+  }
+  // a tip announcement that waits is not sent once the network has stopped, and no timer is set for it: the drain
+  // (which the announcement's timer runs) returns before it reads the clock, the world or the gating module
+  network.tipAnnounce.queue.push('a tipped b 100 JPYC')
+  network.tipAnnounce.tokens = 3
+  network.drainTipAnnouncements()
+  assert.deepEqual(network.tipAnnounce.queue, ['a tipped b 100 JPYC'])
+  assert.equal(network.tipAnnounce.timer, null)
+  assert.equal(timers.tasks.size, 0)
+  assert.deepEqual(touched, [])
 })
 
 test('latched apps cannot dispatch pointer or control callbacks', () => {

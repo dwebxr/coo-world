@@ -30,7 +30,7 @@ import { waitForMemoryToSettle } from './lib/memory.mjs'
 import { failedStart, installAsset, startServer } from './lib/server.mjs'
 import { WireClient, snapshot } from './lib/ws.mjs'
 import {
-  REPORTED_INLINE,
+  REFUSED_INLINE,
   appState,
   becomeAdmin,
   installApp,
@@ -103,6 +103,7 @@ try {
     'console-probe',
     'relay-probe',
     'event-probe',
+    'chat-via-probe',
   ]) {
     installAsset(server, path.join(APPS_DIR, `${name}.js`))
   }
@@ -1848,6 +1849,73 @@ async function probes(admin, watcher) {
     }
   )
 
+  await step(
+    "B4h an app line a browser's client script broadcasts names that browser's player, there and for the others",
+    async () => {
+      const errorsBefore = errorLines().length + pageErrors.length
+      const me = await page.evaluate(() => ({
+        id: window.world.network.id,
+        name: window.world.entities.player.data.name,
+      }))
+      const bystanderName = (await snapshot(PORT)).entities.find(entity => entity.id === bystander.id)?.name
+      ok(me.name && bystanderName && me.name !== bystanderName, `two names: ${me.name}, ${bystanderName}`)
+      const from = bystander.mark()
+      await installApp(page, { id: 'b-via', script: 'asset://chat-via-probe.js', model: 'asset://ai.glb' })
+      const line = body =>
+        bystander.waitFor(m => m.method === 'onChatAdded' && m.data?.body === body, {
+          from,
+          timeout: 10000 * TIMEOUT_SCALE,
+        })
+      // what the others get: the client script's line names the browser's player (set by the server), the server
+      // script's names nobody. The client script speaks as soon as it starts, which can be before the server's own
+      // build of the app has loaded: the app's name is its blueprint record's all the same
+      const client = (await line(`P_VIA_CLIENT ${me.id}`)).data
+      eq(client.kind, 'app', 'an app line')
+      eq(client.app, 'b-via', "the app's name, from the server's blueprint record")
+      eq(client.from, 'Clerk', 'the display name the script chose')
+      eq(JSON.stringify(client.via), JSON.stringify({ id: me.id, name: me.name }), "the browser's player")
+      const server = (await line('P_VIA_SERVER')).data
+      eq(server.kind, 'app', "the server script's line is an app line")
+      eq(Object.hasOwn(server, 'via'), false, "the server script's line names nobody")
+      // a line a wire client posts under the same app (built on the server by now: its script has spoken), claiming
+      // the browser's player: the browser shows the wire client
+      bystander.send('appChat', { id: 'b-via', body: 'P_VIA_WIRE', from: 'Admin', via: { id: me.id, name: me.name } })
+      const row = body =>
+        page.evaluate(text => {
+          const rows = [...document.querySelectorAll('.mainchat-msgs .message')].filter(
+            r => r.querySelector('.message-body')?.textContent === text
+          )
+          const r = rows[rows.length - 1]
+          if (!r) return null
+          const via = r.querySelector('.message-via')
+          return {
+            app: r.querySelector('.message-app')?.textContent ?? null,
+            from: r.querySelector('.message-from')?.textContent ?? null,
+            via: via?.textContent ?? null,
+            title: via?.getAttribute('title') ?? null,
+            opacity: via ? getComputedStyle(via).opacity : null,
+            order: [...r.children].map(child => child.className),
+          }
+        }, body)
+      const shown = body => waitUntil(() => row(body), { timeout: 10000, message: `the line ${body} in the chat` })
+      const own = await shown(`P_VIA_CLIENT ${me.id}`)
+      eq(own.via, `via ${me.name}`, "the browser's own copy names its player")
+      eq(own.title, `Relayed from ${me.name}'s connection (player id: ${me.id})`, 'the hint')
+      eq(own.opacity, '0.6', 'quieter than the line')
+      eq(own.order.join(' '), 'message-app message-from message-via message-body', 'after the app and [from]')
+      const wire = await shown('P_VIA_WIRE')
+      eq(wire.app, 'b-via', "the app's name, from the server's blueprint")
+      eq(wire.from, '[Admin]', 'the display name the packet chose')
+      eq(wire.via, `via ${bystanderName}`, "the wire client's player, not the via it claimed")
+      eq(wire.title, `Relayed from ${bystanderName}'s connection (player id: ${bystander.id})`, "the wire client's id")
+      const serverRow = await shown('P_VIA_SERVER')
+      eq(serverRow.via, null, "the server script's line shows the app alone")
+      eq(serverRow.order.join(' '), 'message-app message-from message-body', 'as before')
+      eq(errorLines().length + pageErrors.length - errorsBefore, 0, 'no errors')
+      return `the browser (${me.name}) and the wire client (${bystanderName}) each named on their line, with their ids in the hint; the server script's line names nobody`
+    }
+  )
+
   // browser-side probes (these also run on the server, under different ids)
   await installApp(page, {
     id: 'b-observer',
@@ -2464,23 +2532,25 @@ async function probes(admin, watcher) {
     'B27 server log: no unhandled rejections or SES errors'
   )
 
-  // ---------- the report-only policy ----------
-  // Everything this run did in the browser (the world, uploads, the script editor from cdnjs with its workers, the
-  // apps above) is inside the policy the page is tried against: no document saw a violation, and no browser posted
-  // one (a worker's would only show there). Reports are posted a moment after the event.
+  // ---------- the world page's policy, enforced ----------
+  // The server runs with CSP_MODE=enforce (lib/server.mjs): a refusal in what this run did in the browser (the world,
+  // uploads, the script editor from cdnjs with its workers, the apps above) would have broken the step that needed it.
+  // No document saw a violation, and no report had reached the server three seconds after the last step (a worker's
+  // violation shows only there; reports are posted a moment after the event, and one later than that is not seen).
   await sleep(3000)
   const posted = server.lines(/\[csp\]/)
   record(
     violations.length === 0 && posted.length === 0,
-    'B28 the report-only policy: nothing this run did is outside it',
+    'B28 the enforced policy: nothing this run did was refused',
     JSON.stringify({ violations: violations.slice(0, 5), posted: posted.slice(0, 5) })
   )
-  // And what it is: a report. An inline script without the nonce is outside the policy; it RUNS all the same (the
-  // policy is not enforced), the document is told, and the server writes what was posted to it.
+  // And that it is enforced: an inline script without the nonce is outside the policy; it does NOT run, the document
+  // is told (disposition `enforce`), and the server writes what was posted to it. (Report mode, where the same script
+  // runs and is reported, is checked by gate-extras.mjs.)
   const before = violations.length
   const ran = await runInlineScript(page)
   // the report reaches the server and the event reaches this process each in its own time: wait for both
-  const wrote = await waitUntil(() => server.lines(REPORTED_INLINE).length === 1 && violations.length > before, {
+  const wrote = await waitUntil(() => server.lines(REFUSED_INLINE).length === 1 && violations.length > before, {
     timeout: 15000,
     message: 'the report and the event',
   })
@@ -2488,13 +2558,14 @@ async function probes(admin, watcher) {
     .catch(() => false)
   const seen = violations.slice(before)
   record(
-    ran === 1 &&
+    ran === undefined &&
       wrote &&
       seen.length === 1 &&
       seen[0].directive === 'script-src-elem' &&
       seen[0].blocked === 'inline' &&
-      seen[0].disposition === 'report',
-    'B29 an inline script without the nonce runs, and is reported (the policy is report-only)',
+      seen[0].disposition === 'enforce' &&
+      server.lines(/\[csp\]/).length === 1,
+    'B29 an inline script without the nonce does not run, and is reported (the policy is enforced)',
     JSON.stringify({ ran, seen, posted: server.lines(/\[csp\]/).slice(0, 5) })
   )
 }

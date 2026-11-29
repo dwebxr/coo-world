@@ -3,7 +3,7 @@
 //
 // test/packetAccess.test.js holds this table to the registry (a name without a rule fails, and so does a rule for a
 // name that is gone) and to the server (a name whose rules say it is handled has an `on<Name>`, and the reverse).
-// test/packetRefusals.test.js asks the handlers themselves, rule by rule, through the network harness.
+// test/packetRefusals.test.js asks the handlers themselves, rule by rule, on the real class (test/lib/network.mjs).
 // test/e2e/access-control.mjs sends the packets against a running server: each rule names the case there that
 // tries it (`e2e`), or the existing test that does (`cover`), and the suite fails when a case named here did not
 // run. So a new packet cannot be added without saying who may send it, and a rule cannot claim a case that does
@@ -25,7 +25,7 @@ export const CLASSES = {
   'no-handler': 'server to client; the server has no handler for it, so a copy a client sends does nothing',
   nobody: 'refused whoever sends it, an admin included',
   'app-line':
-    "a client script's line of chat: any connection may send it, and a line the server relays is the line of the app it names, never a player's",
+    "a client script's line of chat: any connection may send it, and a line the server relays is the line of the app it names, never a player's, and names the sender's player in `via`",
   world: "depends on the world's settings: what is refused in one world is allowed in another",
 }
 
@@ -176,7 +176,7 @@ export const PACKET_RULES = {
   appChat: [
     e2e(
       'app-line',
-      "a client script's world.chat(): relayed, if at all, as the line of an app that exists (kind app, no player id, the app's name from the server's blueprint), within the connection's budget. Not checked by anything: which app's script sent it (a known gap, CHANGELOG \"What remains\"; the suite says in a GAP line what the server did)",
+      "a client script's world.chat(): relayed, if at all, as the line of an app that exists (kind app, no player id, the app's name from the server's blueprint record), naming the sender's player in `via` (the server's, whatever the packet claimed), within the connection's budget. Not checked by anything, and the server cannot tell: which app's script sent it (CHANGELOG \"What remains\")",
       'app-chat'
     ),
   ],
@@ -220,7 +220,7 @@ export const OTHER_COVER = [
 export const REFUSED_EVENT_NAMES = ['tip', 'evmWallet', 'command']
 
 // the cases of access-control.mjs that are not about one packet
-export const OTHER_CASES = ['identity', 'secrets', 'secrets-wallet-world']
+export const OTHER_CASES = ['identity', 'secrets', 'secrets-wallet-world', 'reserve']
 
 export const rulesOf = name => (Object.prototype.hasOwnProperty.call(PACKET_RULES, name) ? PACKET_RULES[name] : null)
 export const isHandled = name => (rulesOf(name) ?? []).some(rule => HANDLED.includes(rule.class))

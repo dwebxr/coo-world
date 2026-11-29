@@ -1,21 +1,19 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { EventEmitter } from 'node:events'
-import fs from 'node:fs'
-import vm from 'node:vm'
-import moment from 'moment'
-import { isAvatarUrl, sanitizeName } from '../src/core/extras/entityModifyPolicy.js'
 import { SNAPSHOT_CAP } from '../src/core/extras/writeLedger.js'
-import { readPacket } from '../src/core/packets.js'
+import { PROTOCOL_VERSION, readPacket } from '../src/core/packets.js'
 import { createConnectionLimits, readConnectionLimitsEnv } from '../src/server/connectionLimits.js'
-import { connectionMethod, fakeWs, loadRoute, makeNetwork } from './lib/networkHarness.mjs'
+import { fakeWs, inside, loadNetwork, makeNetwork } from './lib/network.mjs'
+// (the route is imported from src/server/wsRoute.js, test/lib/wsRoute.mjs)
+import { loadRoute } from './lib/wsRoute.mjs'
 
-const source = fs.readFileSync(new URL('../src/core/systems/ServerNetwork.js', import.meta.url), 'utf8')
-const disconnect = source.match(/^ {2}onDisconnect = [^]*?^ {2}}/m)?.[0]
-assert.ok(disconnect)
-const Disconnect = vm.runInNewContext(`(class { ${disconnect.replace(' = ', '').replace(' =>', '')} })`, {
-  solanaGating: { clearSocket() {} },
-})
+// The real network (test/lib/network.mjs), its own onConnection and onDisconnect. What the old harness injected
+// into the join is given per test through stand-in modules: the session tokens (each step of the join can be held,
+// below) and the id of a new user
+const UTILS = 'src/core/utils.js'
+const SESSION = 'src/core/utils-server.js'
+const net = await loadNetwork({ standIns: [UTILS, SESSION] })
 const stages = ['readJWT', 'lookup', 'insert', 'createJWT', 'livekit']
 
 function deferred() {
@@ -28,8 +26,8 @@ function deferred() {
 }
 
 // `lapsed`: the user row of a genuine token that is past its end ({ id, rank }), for a connection whose token no
-// longer signs anyone in
-function fixture({ pause, fail, existing = false, auth = { userId: 'player' }, lapsed = null } = {}) {
+// longer signs anyone in; `rank`: the stored rank of the existing user; `env`: the network's environment on top
+function fixture(t, { pause, fail, existing = false, auth = { userId: 'player' }, lapsed = null, rank = 0, env } = {}) {
   const logs = []
   const calls = []
   const players = new Map()
@@ -48,18 +46,16 @@ function fixture({ pause, fail, existing = false, auth = { userId: 'player' }, l
     }
     return Promise.resolve(value)
   }
-  const network = makeNetwork(line => logs.push(line))
-  network.onDisconnect = Disconnect.prototype.onDisconnect
-  network.connecting = new Set()
-  network.spawn = { position: [0, 0, 0], quaternion: [0, 0, 0, 1] }
-  const user = { id: 'player', name: 'Saved', rank: 0 }
-  network.db = table => {
-    assert.equal(table, 'users')
+  const user = { id: 'player', name: 'Saved', rank }
+  // (the checks of what the join hands its collaborators are made inside onConnection's own catch, which takes a
+  // throw for a failed join: inside() reports them at the end of the test as well)
+  const db = table => {
+    inside(t, () => assert.equal(table, 'users'))
     return {
       where(key, id) {
-        assert.equal(key, 'id')
+        inside(t, () => assert.equal(key, 'id'))
         if (lapsed && id === lapsed.id) return { first: () => step('lapsed lookup', lapsed) }
-        assert.equal(id, user.id)
+        inside(t, () => assert.equal(id, user.id))
         return { first: () => step('lookup', existing ? user : undefined) }
       },
       insert(row) {
@@ -68,6 +64,21 @@ function fixture({ pause, fail, existing = false, auth = { userId: 'player' }, l
       },
     }
   }
+  const network = makeNetwork(t, {
+    net,
+    log: line => logs.push(line),
+    init: { db },
+    env,
+    modules: {
+      [SESSION]: {
+        readJWT: () => step('readJWT', auth),
+        createJWT: () => step('createJWT', 'new-token'),
+        expiredSessionUser: () => step('expiredSessionUser', lapsed?.id ?? null),
+      },
+      [UTILS]: { uuid: () => user.id },
+    },
+  })
+  network.spawn = { position: [0, 0, 0], quaternion: [0, 0, 0, 1] }
   const serial = { serialize: () => [] }
   Object.assign(network.world, {
     settings: { ...serial, playerLimit: 0 },
@@ -83,8 +94,10 @@ function fixture({ pause, fail, existing = false, auth = { userId: 'player' }, l
         const player = {
           data,
           destroy(local) {
-            assert.equal(local, true)
-            assert.equal(this.destroyed, undefined, 'cleanup runs once, even when close follows a failure')
+            inside(t, () => {
+              assert.equal(local, true)
+              assert.equal(this.destroyed, undefined, 'cleanup runs once, even when close follows a failure')
+            })
             this.destroyed = true
             destroyed.push(player)
             players.delete(data.id)
@@ -105,9 +118,11 @@ function fixture({ pause, fail, existing = false, auth = { userId: 'player' }, l
     },
     events: {
       emit(name, data) {
-        assert.equal(name, 'enter')
-        assert.ok(Object.isFrozen(data), 'the enter payload every app sees is frozen')
-        assert.ok(network.sockets.has(data.playerId), 'socket is registered before enter')
+        inside(t, () => {
+          assert.equal(name, 'enter')
+          assert.ok(Object.isFrozen(data), 'the enter payload every app sees is frozen')
+          assert.ok(network.sockets.has(data.playerId), 'socket is registered before enter')
+        })
         // 'cleanup': a failure after the player was added, whose clean-up throws too
         if (fail === 'enter' || fail === 'cleanup') throw failure
         entered.push(data.playerId)
@@ -118,19 +133,6 @@ function fixture({ pause, fail, existing = false, auth = { userId: 'player' }, l
     network.write = () => {
       throw failure
     }
-  network.onConnection = connectionMethod({
-    isNumber: value => typeof value === 'number',
-    sanitizeName,
-    isAvatarUrl,
-    readJWT: () => step('readJWT', auth),
-    createJWT: () => step('createJWT', 'new-token'),
-    expiredSessionUser: () => step('expiredSessionUser', lapsed?.id ?? null),
-    uuid: () => user.id,
-    moment,
-    process: { env: {} },
-    performance,
-    HEALTH_MAX: 100,
-  })
   const limits = createConnectionLimits({ ...readConnectionLimitsEnv({}), ratePerMin: 0 })
   const { preValidation } = loadRoute(limits, network)
   const peer = () => {
@@ -152,7 +154,9 @@ function fixture({ pause, fail, existing = false, auth = { userId: 'player' }, l
     return ws
   }
   const ws = peer()
-  const run = (params = { authToken: 'token' }, target = ws) => network.onConnection(target, params)
+  // `admission`: what the route hands on of the door ({ rankedUser })
+  const run = (params = { authToken: 'token' }, target = ws, admission) =>
+    network.onConnection(target, params, undefined, admission)
   return {
     network,
     ws,
@@ -173,8 +177,8 @@ function fixture({ pause, fail, existing = false, auth = { userId: 'player' }, l
 }
 
 for (const pause of stages) {
-  test(`onConnection: close during ${pause} stops setup and releases the transport lease`, async () => {
-    const f = fixture({ pause })
+  test(`onConnection: close during ${pause} stops setup and releases the transport lease`, async t => {
+    const f = fixture(t, { pause })
     const running = f.run()
     const value = await f.reached.promise
     assert.equal(f.ws.listenerCount('close'), 1, 'cancellation listener is installed before awaiting')
@@ -194,8 +198,8 @@ for (const pause of stages) {
     assert.deepEqual(f.entered, [])
   })
 
-  test(`onConnection: rejection of ${pause} closes with 1011 and holds the lease until close`, async () => {
-    const f = fixture({ pause })
+  test(`onConnection: rejection of ${pause} closes with 1011 and holds the lease until close`, async t => {
+    const f = fixture(t, { pause })
     const running = f.run()
     await f.reached.promise
     f.pending.reject(f.failure)
@@ -212,9 +216,239 @@ for (const pause of stages) {
   })
 }
 
+// A stored admin past playerLimit on one of the places kept for ranked users, with `rankedUser` handed in as the route
+// hands it (the transport's lease here is an ordinary one: the ranked lease of the door is the tests below): a close
+// during each of its waits gives back the place past playerLimit and the user id, and the next connection of that
+// admin takes the place again
+for (const pause of ['readJWT', 'lookup', 'livekit']) {
+  test(`onConnection: close during ${pause} on a place kept past playerLimit releases it and the user id`, async t => {
+    const f = fixture(t, { pause, existing: true, rank: 2, env: { ADMIN_CODE: 'code', WS_RESERVED_SOCKETS: '1' } })
+    f.network.storedRanks.set('player', 2)
+    f.network.world.settings.playerLimit = 1
+    const other = {}
+    f.network.sockets.set('other', other)
+    const running = f.run(undefined, undefined, { rankedUser: 'player' })
+    const value = await f.reached.promise
+    // (the token is read before a place is taken)
+    assert.equal(f.network.playersPresent(), pause === 'readJWT' ? 1 : 2, 'the kept place is held while the join waits')
+    if (pause === 'livekit') assert.equal(f.network.connecting.size, 1)
+    f.ws.finishClose()
+    assert.equal(f.network.playersPresent(), 1, 'given back with the connection')
+    f.pending.resolve(value)
+    await running
+    assert.deepEqual(
+      f.calls,
+      ['readJWT', 'lookup', 'livekit'].slice(0, ['readJWT', 'lookup', 'livekit'].indexOf(pause) + 1)
+    )
+    assert.equal(f.network.joining?.size ?? 0, 0)
+    assert.equal(f.network.arriving ?? 0, 0)
+    assert.equal(f.network.connecting.size, 0)
+    assert.equal(f.limits.stats().active, 0)
+    assert.deepEqual(f.ws.packets, [])
+    assert.equal(f.added.length, 0)
+    // the admin again: the kept place is there to take
+    const again = f.peer()
+    await f.run(undefined, again, { rankedUser: 'player' })
+    assert.equal(readPacket(again.packets[0])[0], 'onSnapshot')
+    assert.equal(f.network.playersPresent(), 2)
+    assert.equal(f.inserted.length, 0)
+    again.finishClose()
+    assert.equal(f.network.sockets.get('other'), other)
+    assert.equal(f.limits.stats().active, 0)
+  })
+}
+
+// The door's ranked path for the join of fixture `f`: WS_MAX_SOCKETS 1, taken by a visitor's lease, and 2 places
+// kept for ranked users. The session token 'token' is the player's (the fixture's readJWT says so); the door's two
+// questions of it are answered by a stand-in that says the same. The ranked lease is taken by the route's own
+// preValidation and handed on by the route's own handler (`rankedUser` from the lease) to the real onConnection.
+// - connect(): an upgrade with that token at the cap -> { ws, transport, join }. Its transport closes when the server
+//   terminates the connection (a kick, a takeover: as the ws library's terminate destroys the socket) or when the
+//   test finishes the close (`finishClose`), and only then.
+// - readmitted(): the same user is let in twice more at the cap (the 2 of its own on that path: its count is back at
+//   0, and so is the count of ranked leases), not a third time, and gives both back.
+const KEPT_ENV = { ADMIN_CODE: 'code', WS_RESERVED_SOCKETS: '2' }
+function keptDoor(f) {
+  const limits = createConnectionLimits({ ...readConnectionLimitsEnv({}), ratePerMin: 0, maxSockets: 1, reserved: 2 })
+  const route = loadRoute(limits, f.network, undefined, {
+    claimedUserId: token => (token === 'token' ? 'player' : null),
+    readNow: token => (token === 'token' ? { userId: 'player', renew: false } : null),
+  })
+  let handler
+  route.register({ get: (_path, _options, fn) => (handler = fn) })
+  // the join the handler starts (it does not wait for it)
+  const joins = []
+  const onConnection = f.network.onConnection
+  f.network.onConnection = function (...args) {
+    const join = onConnection.apply(this, args)
+    joins.push(join)
+    return join
+  }
+  const upgrade = authToken => {
+    const transport = new EventEmitter()
+    const reply = { code: () => reply, header: () => reply, send() {} }
+    let passed = false
+    const request = { ws: true, raw: { socket: transport }, headers: {}, ip: '127.0.0.1', query: { authToken } }
+    route.preValidation(request, reply, () => (passed = true))
+    return { transport, passed }
+  }
+  assert.equal(upgrade(undefined).passed, true, 'a visitor takes the one place of WS_MAX_SOCKETS')
+  const connect = () => {
+    const { transport, passed } = upgrade('token')
+    assert.equal(passed, true, 'let in at the cap')
+    const ws = fakeWs()
+    ws.closeCodes = []
+    ws.close = code => {
+      ws.closeCodes.push(code)
+      ws.readyState = 2
+    }
+    const terminate = ws.terminate
+    ws.terminate = () => {
+      terminate()
+      transport.emit('close')
+    }
+    ws.finishClose = () => {
+      ws.drain()
+      ws.readyState = 3
+      transport.emit('close')
+      ws.emit('close', 1000)
+    }
+    const query = { v: String(PROTOCOL_VERSION), authToken: 'token' }
+    handler(ws, { query, headers: {}, ip: '127.0.0.1', raw: { socket: transport } })
+    return { ws, transport, join: joins.at(-1) }
+  }
+  const readmitted = () => {
+    const both = [upgrade('token'), upgrade('token')]
+    assert.deepEqual(
+      both.map(lease => lease.passed),
+      [true, true],
+      'let in at the cap again, twice: its own 2 on the ranked path'
+    )
+    assert.deepEqual(limits.stats(), { tracked: 1, active: 3, ranked: 2, users: 1 })
+    assert.equal(upgrade('token').passed, false, 'and not a third time')
+    for (const { transport } of both) transport.emit('close')
+    assert.deepEqual(limits.stats(), { tracked: 1, active: 1, ranked: 0, users: 1 })
+  }
+  return { limits, connect, readmitted }
+}
+const HELD = { tracked: 1, active: 2, ranked: 1, users: 1 } // the visitor and one ranked lease
+const BACK = { tracked: 1, active: 1, ranked: 0, users: 1 } // the visitor's alone (the user's entry waits for a sweep)
+// a stored admin on the list and in the row
+const keptFixture = (t, options = {}) => {
+  const f = fixture(t, { existing: true, rank: 2, env: KEPT_ENV, ...options })
+  f.network.storedRanks.set('player', 2)
+  return f
+}
+
+// an existing user has three waits: the token, the row, the voice token (no insert, no new token)
+for (const pause of ['readJWT', 'lookup', 'livekit']) {
+  test(`kept place at the door: a close during ${pause} gives back the ranked lease and the user's count`, async t => {
+    const f = keptFixture(t, { pause })
+    const door = keptDoor(f)
+    const { ws, join } = door.connect()
+    assert.deepEqual(door.limits.stats(), HELD)
+    const value = await f.reached.promise
+    ws.finishClose()
+    f.pending.resolve(value)
+    await join
+    assert.deepEqual(ws.packets, [])
+    assert.equal(f.network.sockets.size, 0)
+    assert.deepEqual(door.limits.stats(), BACK)
+    door.readmitted()
+  })
+
+  test(`kept place at the door: a join that fails at ${pause} holds its ranked lease until the transport closes`, async t => {
+    const f = keptFixture(t, { pause })
+    const door = keptDoor(f)
+    const { ws, join } = door.connect()
+    await f.reached.promise
+    f.pending.reject(f.failure)
+    await join
+    assert.deepEqual(ws.closeCodes, [1011])
+    assert.deepEqual(door.limits.stats(), HELD, 'a close asked for is not a closed transport')
+    ws.finishClose()
+    assert.deepEqual(door.limits.stats(), BACK)
+    door.readmitted()
+  })
+}
+
+test('kept place at the door: a join refused after the door (its row is not ranked) holds the lease until the close', async t => {
+  // the list says admin, the row says visitor (a database edit the server did not see)
+  const f = keptFixture(t, { rank: 0 })
+  const door = keptDoor(f)
+  const { ws, join } = door.connect()
+  await join
+  assert.deepEqual(readPacket(ws.packets[0]), ['onKick', 'player_limit'])
+  assert.deepEqual(ws.closeCodes, [undefined])
+  assert.equal(f.inserted.length, 0)
+  assert.deepEqual(door.limits.stats(), HELD)
+  ws.finishClose()
+  assert.deepEqual(door.limits.stats(), BACK)
+  door.readmitted()
+  assert.equal(f.logs.filter(line => line.includes('kept for ranked users is not one')).length, 1)
+})
+
+test('kept place at the door: a second connection refused as a duplicate holds its own lease until its close', async t => {
+  const f = keptFixture(t)
+  f.network.takeoverPingMs = 1000
+  const door = keptDoor(f)
+  const first = door.connect()
+  await first.join
+  assert.ok(f.network.sockets.get('player'))
+  const second = door.connect()
+  assert.deepEqual(door.limits.stats(), { tracked: 1, active: 3, ranked: 2, users: 1 })
+  await new Promise(resolve => setImmediate(resolve))
+  first.ws.emit('pong')
+  await second.join
+  assert.deepEqual(readPacket(second.ws.packets[0]), ['onKick', 'duplicate_user'])
+  assert.deepEqual(door.limits.stats(), { tracked: 1, active: 3, ranked: 2, users: 1 })
+  second.ws.finishClose()
+  assert.deepEqual(door.limits.stats(), HELD)
+  first.ws.finishClose()
+  assert.deepEqual(door.limits.stats(), BACK)
+  door.readmitted()
+})
+
+test('kept place at the door: a kick terminates the connection, and its ranked lease comes back with it', async t => {
+  const f = keptFixture(t)
+  t.mock.method(console, 'log', () => {})
+  const door = keptDoor(f)
+  const { ws, join } = door.connect()
+  await join
+  assert.deepEqual(door.limits.stats(), HELD)
+  // a moderator who outranks the player (the kick handler's own checks; its rank is not this test's subject)
+  f.network.world.entities.getPlayer = id => f.players.get(id)
+  const moderator = { id: 'moderator', player: { isAdmin: () => true, outranks: () => true }, send() {} }
+  f.network.onKick(moderator, 'player')
+  assert.equal(ws.terminations, 1, 'terminated')
+  assert.equal(f.network.sockets.size, 0)
+  assert.deepEqual(door.limits.stats(), BACK)
+  // (kicked: the same user is refused at the join for a while, not at the door)
+  door.readmitted()
+})
+
+test('kept place at the door: a takeover terminates the silent connection, whose lease comes back; the new one keeps its own', async t => {
+  const f = keptFixture(t)
+  f.network.takeoverPingMs = 20
+  f.network.takeoverCloseMs = 50
+  const door = keptDoor(f)
+  const first = door.connect()
+  await first.join
+  // the same user again, on the second of its own 2: the first is silent and gives way
+  const second = door.connect()
+  await second.join
+  assert.equal(readPacket(second.ws.packets[0])[0], 'onSnapshot')
+  assert.equal(first.ws.terminations, 1)
+  assert.equal(f.network.sockets.get('player').ws, second.ws)
+  assert.deepEqual(door.limits.stats(), HELD, "the old transport's lease is back, the new one holds its own")
+  second.ws.finishClose()
+  assert.deepEqual(door.limits.stats(), BACK)
+  door.readmitted()
+})
+
 for (const fail of ['add-before', 'add-after', 'snapshot', 'write', 'enter', 'cleanup']) {
-  test(`onConnection: ${fail} failure after users insert cleans up before closing`, async () => {
-    const f = fixture({ fail })
+  test(`onConnection: ${fail} failure after users insert cleans up before closing`, async t => {
+    const f = fixture(t, { fail })
     await f.run()
     assert.equal(f.inserted.length, 1)
     assert.equal(f.added.length, fail === 'add-before' || fail === 'snapshot' ? 0 : 1)
@@ -231,9 +465,9 @@ for (const fail of ['add-before', 'add-after', 'snapshot', 'write', 'enter', 'cl
   })
 }
 
-test('onConnection: new and existing users receive a snapshot and disconnect normally', async () => {
+test('onConnection: new and existing users receive a snapshot and disconnect normally', async t => {
   for (const existing of [false, true]) {
-    const f = fixture({ existing })
+    const f = fixture(t, { existing })
     await f.run()
     const socket = f.network.sockets.get('player')
     assert.ok(socket)
@@ -253,9 +487,9 @@ test('onConnection: new and existing users receive a snapshot and disconnect nor
   }
 })
 
-test('onConnection: an invalid or absent JWT still creates an anonymous user', async () => {
+test('onConnection: an invalid or absent JWT still creates an anonymous user', async t => {
   for (const params of [{ authToken: 'invalid' }, {}]) {
-    const f = fixture({ auth: null })
+    const f = fixture(t, { auth: null })
     await f.run(params)
     assert.equal(f.inserted.length, 1)
     assert.ok(!f.calls.includes('lookup'))
@@ -264,8 +498,8 @@ test('onConnection: an invalid or absent JWT still creates an anonymous user', a
   }
 })
 
-test('onConnection: a second connection while the first is still connecting is refused', async () => {
-  const f = fixture({ existing: true, pause: 'livekit' })
+test('onConnection: a second connection while the first is still connecting is refused', async t => {
+  const f = fixture(t, { existing: true, pause: 'livekit' })
   const running = f.run()
   const value = await f.reached.promise
   const ws = f.peer()
@@ -282,8 +516,8 @@ test('onConnection: a second connection while the first is still connecting is r
   assert.equal(f.limits.stats().active, 0)
 })
 
-test('onConnection: a registered player whose connection answers a ping keeps it; the newcomer is refused', async () => {
-  const f = fixture({ existing: true })
+test('onConnection: a registered player whose connection answers a ping keeps it; the newcomer is refused', async t => {
+  const f = fixture(t, { existing: true })
   f.network.takeoverPingMs = 1000
   await f.run()
   const first = f.network.sockets.get('player')
@@ -308,8 +542,8 @@ test('onConnection: a registered player whose connection answers a ping keeps it
   assert.equal(f.limits.stats().active, 0)
 })
 
-test('onConnection: a registered player whose connection is silent (a suspended phone tab) gives way', async () => {
-  const f = fixture({ existing: true })
+test('onConnection: a registered player whose connection is silent (a suspended phone tab) gives way', async t => {
+  const f = fixture(t, { existing: true })
   f.network.takeoverPingMs = 20
   await f.run()
   const first = f.network.sockets.get('player')
@@ -331,8 +565,8 @@ test('onConnection: a registered player whose connection is silent (a suspended 
   assert.equal(f.limits.stats().active, 0)
 })
 
-test('onConnection: player limit kicks through the writer before touching the database', async () => {
-  const f = fixture()
+test('onConnection: player limit kicks through the writer before touching the database', async t => {
+  const f = fixture(t)
   f.network.world.settings.playerLimit = 1
   const other = {}
   f.network.sockets.set('other', other)
@@ -345,7 +579,7 @@ test('onConnection: player limit kicks through the writer before touching the da
   f.ws.finishClose()
   assert.equal(f.limits.stats().active, 0)
   // no token at all: refused without reading anything
-  const g = fixture()
+  const g = fixture(t)
   g.network.world.settings.playerLimit = 1
   g.network.sockets.set('other', {})
   await g.run({})
@@ -354,8 +588,8 @@ test('onConnection: player limit kicks through the writer before touching the da
   g.ws.finishClose()
 })
 
-test('onConnection: in a full world, a player whose old connection went silent can still come back', async () => {
-  const f = fixture({ existing: true })
+test('onConnection: in a full world, a player whose old connection went silent can still come back', async t => {
+  const f = fixture(t, { existing: true })
   f.network.takeoverPingMs = 20
   f.network.world.settings.playerLimit = 1
   await f.run()
@@ -369,8 +603,8 @@ test('onConnection: in a full world, a player whose old connection went silent c
   f.ws.finishClose()
 })
 
-test('onConnection: a newcomer that closes while the old connection is asked frees the id at once', async () => {
-  const f = fixture({ existing: true })
+test('onConnection: a newcomer that closes while the old connection is asked frees the id at once', async t => {
+  const f = fixture(t, { existing: true })
   // long enough that only an early end (not the deadline) can finish the wait within the check below
   f.network.takeoverPingMs = 3000
   await f.run()
@@ -405,8 +639,8 @@ test('onConnection: a newcomer that closes while the old connection is asked fre
 // (What a join gets when its user's rank, name or avatar changed while it was being set up, the takeover included,
 // is in test/userRowsNetwork.test.js, through the handlers that make those changes.)
 
-test('answersPing: the mark stays until its own deadline, and a later probe keeps its own', async () => {
-  const f = fixture({ existing: true })
+test('answersPing: the mark stays until its own deadline, and a later probe keeps its own', async t => {
+  const f = fixture(t, { existing: true })
   await f.run()
   const socket = f.network.sockets.get('player')
   const answered = f.network.answersPing(socket, 40)
@@ -427,8 +661,8 @@ test('answersPing: the mark stays until its own deadline, and a later probe keep
   f.ws.finishClose()
 })
 
-test('playersPresent: a user counts once, registered or joining, and a join of no known user counts on its own', () => {
-  const f = fixture()
+test('playersPresent: a user counts once, registered or joining, and a join of no known user counts on its own', t => {
+  const f = fixture(t)
   f.network.sockets.set('player', {})
   f.network.sockets.set('other', {})
   assert.equal(f.network.playersPresent(), 2)
@@ -458,8 +692,8 @@ const holdVoice = f => {
   return hold
 }
 
-test('onConnection: in a full world, nobody else can take the place of a player being replaced', async () => {
-  const f = fixture({ existing: true })
+test('onConnection: in a full world, nobody else can take the place of a player being replaced', async t => {
+  const f = fixture(t, { existing: true })
   f.network.takeoverPingMs = 20
   f.network.world.settings.playerLimit = 1
   await f.run()
@@ -483,8 +717,8 @@ test('onConnection: in a full world, nobody else can take the place of a player 
   f.ws.finishClose()
 })
 
-test('onConnection: a replacement that closes during its last wait gives back the place and the id at once', async () => {
-  const f = fixture({ existing: true })
+test('onConnection: a replacement that closes during its last wait gives back the place and the id at once', async t => {
+  const f = fixture(t, { existing: true })
   f.network.takeoverPingMs = 20
   f.network.world.settings.playerLimit = 1
   await f.run()
@@ -516,8 +750,8 @@ test('onConnection: a replacement that closes during its last wait gives back th
   f.ws.finishClose()
 })
 
-test('checkSockets: a connection being asked by a takeover is left to it', () => {
-  const f = fixture()
+test('checkSockets: a connection being asked by a takeover is left to it', t => {
+  const f = fixture(t)
   const terminated = []
   const probing = { probing: true, pingPending: true, alive: false, disconnect: () => terminated.push('probing') }
   const stale = { probing: false, pingPending: true, alive: false, disconnect: () => terminated.push('stale') }
@@ -527,8 +761,8 @@ test('checkSockets: a connection being asked by a takeover is left to it', () =>
   assert.deepEqual(terminated, ['stale'])
 })
 
-test('onConnection: a refused snapshot write cleans up the player before transport close', async () => {
-  const f = fixture()
+test('onConnection: a refused snapshot write cleans up the player before transport close', async t => {
+  const f = fixture(t)
   f.network.write = () => false
   await f.run()
   assert.equal(f.destroyed.length, 1)
@@ -542,8 +776,8 @@ test('onConnection: a refused snapshot write cleans up the player before transpo
   assert.equal(f.limits.stats().active, 0)
 })
 
-test('onConnection: a snapshot over its cap is refused before any player is added (player_limit kick)', async () => {
-  const f = fixture()
+test('onConnection: a snapshot over its cap is refused before any player is added (player_limit kick)', async t => {
+  const f = fixture(t)
   // over the cap in what it sends, not in what is counted (a world stored before the budget): the visitor passes
   // the headroom rule and the real size refuses it
   f.network.world.blueprints = { serialize: () => 'x'.repeat(SNAPSHOT_CAP) }
@@ -564,8 +798,8 @@ test('onConnection: a snapshot over its cap is refused before any player is adde
   assert.equal(f.limits.stats().active, 0)
 })
 
-test('onConnection: a snapshot near 900 KiB is the first write and completes a join', async () => {
-  const f = fixture()
+test('onConnection: a snapshot near 900 KiB is the first write and completes a join', async t => {
+  const f = fixture(t)
   f.network.world.blueprints = { serialize: () => [{ id: 'loaded', props: { text: 'x'.repeat(900 * 1024) } }] }
   await f.run()
   assert.equal(f.network.sockets.size, 1)
@@ -580,19 +814,21 @@ test('onConnection: a snapshot near 900 KiB is the first write and completes a j
   assert.equal(f.limits.stats().active, 0)
 })
 
-test('onConnection: arbitrary thrown values are never inspected or stringified', async () => {
-  const f = fixture({ pause: 'createJWT' })
+test('onConnection: arbitrary thrown values are never inspected or stringified', async t => {
+  const f = fixture(t, { pause: 'createJWT' })
   const running = f.run()
   await f.reached.promise
+  // (read, if at all, inside catches of the class: briefError catches what reading an error throws. inside() reports
+  // each check at the end of the test as well)
   const error = {
     get message() {
-      return assert.fail('message getter')
+      return inside(t, () => assert.fail('message getter'))
     },
     toString() {
-      assert.fail('toString')
+      inside(t, () => assert.fail('toString'))
     },
     toJSON() {
-      assert.fail('toJSON')
+      inside(t, () => assert.fail('toJSON'))
     },
   }
   f.pending.reject(error)
@@ -602,9 +838,9 @@ test('onConnection: arbitrary thrown values are never inspected or stringified',
   f.ws.finishClose()
 })
 
-test('onConnection: a token due for renewal is replaced in the snapshot, for the same user; a fresh one is kept', async () => {
+test('onConnection: a token due for renewal is replaced in the snapshot, for the same user; a fresh one is kept', async t => {
   for (const renew of [true, false]) {
-    const f = fixture({ existing: true, auth: { userId: 'player', renew } })
+    const f = fixture(t, { existing: true, auth: { userId: 'player', renew } })
     await f.run()
     const [, snapshot] = readPacket(f.ws.packets[0])
     assert.equal(snapshot.id, 'player')
@@ -614,20 +850,20 @@ test('onConnection: a token due for renewal is replaced in the snapshot, for the
     f.ws.finishClose()
   }
   // a token to renew whose user row is gone signs nobody in: a new user, with that user's own new token
-  const f = fixture({ existing: false, auth: { userId: 'player', renew: true } })
+  const f = fixture(t, { existing: false, auth: { userId: 'player', renew: true } })
   await f.run()
   assert.equal(f.inserted.length, 1)
   assert.equal(f.calls.filter(call => call === 'createJWT').length, 1)
   f.ws.finishClose()
 })
 
-test('onConnection: a session that ended unused starts a new visitor, and says so when its user had a rank', async () => {
+test('onConnection: a session that ended unused starts a new visitor, and says so when its user had a rank', async t => {
   for (const [rank, said] of [
     [2, true],
     [1, true],
     [0, false],
   ]) {
-    const f = fixture({ auth: null, lapsed: { id: 'gone-admin\nforged', rank } })
+    const f = fixture(t, { auth: null, lapsed: { id: 'gone-admin\nforged', rank } })
     await f.run({ authToken: 'expired-token' })
     const warnings = f.logs
     assert.equal(f.inserted.length, 1, 'a new anonymous user')
@@ -640,7 +876,7 @@ test('onConnection: a session that ended unused starts a new visitor, and says s
     f.ws.finishClose()
   }
   // the same expired token presented again and again is said once
-  const again = fixture({ auth: null, lapsed: { id: 'gone-admin', rank: 2 } })
+  const again = fixture(t, { auth: null, lapsed: { id: 'gone-admin', rank: 2 } })
   await again.run({ authToken: 'expired-token' })
   again.ws.finishClose()
   for (let i = 0; i < 3; i++) {
@@ -650,7 +886,7 @@ test('onConnection: a session that ended unused starts a new visitor, and says s
   }
   assert.equal(again.logs.filter(line => line.startsWith('[auth] the session of a ranked user')).length, 1)
   // a token that is simply not genuine is not looked up at all
-  const f = fixture({ auth: null })
+  const f = fixture(t, { auth: null })
   await f.run({ authToken: 'forged' })
   assert.ok(!f.calls.includes('lapsed lookup'))
   f.ws.finishClose()

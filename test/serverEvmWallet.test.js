@@ -2,18 +2,28 @@ import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import nacl from 'tweetnacl'
 import { PublicKey } from '@solana/web3.js'
-import moment from 'moment'
 import { privateKeyToAccount } from 'viem/accounts'
-import { connectionMethod, fakeWs, makeNetwork } from './lib/networkHarness.mjs'
+import { fakeWs, inside, loadNetwork, makeNetwork } from './lib/network.mjs'
 import { readPacket } from '../src/core/packets.js'
 import { Ranks } from '../src/core/extras/ranks.js'
-import { sanitizeName, isAvatarUrl } from '../src/core/extras/entityModifyPolicy.js'
-import * as solana from '../src/server/solana-gating.js'
-import * as evm from '../src/server/evm-gating.js'
 import { parseTipTokens } from '../src/core/extras/evmTokens.js'
 import { TRANSFER_TOPIC, encodeAddressWord, encodeUintWord } from '../src/core/extras/evmAbi.js'
 import { RpcError } from '../src/server/evmRpc.js'
 import { createTipWatcher } from '../src/server/evmTipWatcher.js'
+
+// The real network (test/lib/network.mjs). What the old harness injected into the class is given per test through
+// stand-in modules: the two gating modules (the bundle's own, with their switches set), the chain RPCs init() makes
+// (RpcError stays the bundle's), and a session token that is the id of its user. `solana` and `evm` are the
+// bundle's modules, evaluated in a known environment: their limits (TIP_WATCH_MAX from WS_MAX_SOCKETS) are the
+// network's, whatever the shell sets
+const SOLANA = 'src/server/solana-gating.js'
+const EVM = 'src/server/evm-gating.js'
+const EVM_RPC = 'src/server/evmRpc.js'
+const SESSION = 'src/core/utils-server.js'
+const net = await loadNetwork({ standIns: [SOLANA, EVM, EVM_RPC, SESSION] })
+const { solanaGating: solana, evmGating: evm } = net
+// (as the old harness's join had it: no token ever renewed, none taken for an expired session)
+const session = { readJWT: async userId => ({ userId }), expiredSessionUser: async () => null }
 
 const host = { WALLET_HOST: 'test.example', WALLET_URI: 'https://test.example' }
 const solanaEnabled = { ...solana, ...host, TOKEN_GATING_ENABLED: true, REQUIRED_TOKEN_AMOUNT: 10000 }
@@ -35,10 +45,12 @@ const clear = socket => {
 }
 
 // now: the mocked clock at which this network starts. null: the test's clock is already mocked (a second network
-// in one test, a restart)
+// in one test, a restart). env: the environment the network sees on top of the known one; rpcs: what
+// createEvmRpcs() gives init() (the real one by default: no RPC in the known environment); timers: the class's
+// setTimeout and clearTimeout (makeNetwork's `timers`)
 function fixture(
   t,
-  { evmGating = evmEnabled, balance = 0, evmHoldings, tipWatcher, timers, context, now = 1_000_000 } = {}
+  { evmGating = evmEnabled, balance = 0, evmHoldings, tipWatcher, timers, env, rpcs, now = 1_000_000 } = {}
 ) {
   if (now !== null) t.mock.timers.enable({ apis: ['Date'], now })
   const users = new Map()
@@ -52,19 +64,26 @@ function fixture(
     },
   }
   const chat = []
-  const network = makeNetwork(() => {}, {
-    tokenBalanceService: service,
-    evmHoldings,
-    tipWatcher,
-    context: { solanaGating: solanaEnabled, evmGating, process: { env: {} }, ...timers, ...context },
-  })
-  network.spawn = { position: [0, 0, 0], quaternion: [0, 0, 0, 1] }
-  network.db = () => ({
+  const db = () => ({
     where: (column, id) => ({
       first: async () => users.get(id),
       update: async patch => Object.assign(users.get(id), patch),
     }),
   })
+  const network = makeNetwork(t, {
+    net,
+    log: () => {},
+    init: { tokenBalanceService: service, evmHoldings, tipWatcher, db },
+    env,
+    timers,
+    modules: {
+      [SOLANA]: solanaEnabled,
+      [EVM]: evmGating,
+      [EVM_RPC]: rpcs ? { createEvmRpcs: rpcs } : null,
+      [SESSION]: session,
+    },
+  })
+  network.spawn = { position: [0, 0, 0], quaternion: [0, 0, 0, 1] }
   Object.assign(network.world, {
     settings: { serialize: () => ({}), effectiveRank: 0 },
     livekit: { serialize: async () => ({}), clearModifiers() {} },
@@ -90,18 +109,6 @@ function fixture(
       get: id => entities.get(id),
       serialize: () => [...entities.values()].map(player => ({ ...player.data })),
     },
-  })
-  network.onConnection = connectionMethod({
-    solanaGating: solanaEnabled,
-    evmGating,
-    moment,
-    sanitizeName,
-    isAvatarUrl,
-    isNumber: value => typeof value === 'number',
-    readJWT: async userId => ({ userId }),
-    HEALTH_MAX: 100,
-    process: { env: {} },
-    performance,
   })
   const f = { network, calls, events, chat }
   f.connect = async (id = 'visitor', rank = Ranks.VISITOR) => {
@@ -349,7 +356,8 @@ test('evm wallet: Solana and EVM verifications never cancel each other', async t
 
 test('evm wallet: disabled EVM ignores every packet without touching the socket', async t => {
   const f = fixture(t, { evmGating: { ...evmEnabled, EVM_ENABLED: false } })
-  const socket = new Proxy({}, { get: () => assert.fail('disabled handler touched socket') })
+  // (inside(): a handler that catches what touching it throws still fails the test)
+  const socket = new Proxy({}, { get: () => inside(t, () => assert.fail('disabled handler touched socket')) })
   f.network.onRequestEvmNonce(socket, { address: account.address, attempt: 1 })
   await f.network.onRequestEvmVerify(socket, {
     address: account.address,
@@ -373,11 +381,30 @@ test('evm wallet: a socket that disconnected mid-verify gets no reply', async t 
   assert.equal(socket.evmWallet.verified, null)
 })
 
+// currentEvm's own stop check: a handler checks the stop when a packet arrives, and a sign-in that waited for its
+// signature check is current only if the network has not begun to stop meanwhile (stopForFatal sets `stopping`, not
+// the world's fatalError)
+test('evm wallet: a sign-in whose signature check ends after the network began to stop is neither verified nor answered', async t => {
+  const f = fixture(t)
+  const socket = await f.connect()
+  const request = await f.challenge(socket)
+  delete request.message
+  clear(socket)
+  f.events.length = 0
+  const pending = f.network.onRequestEvmVerify(socket, request)
+  f.network.stopForFatal()
+  await pending
+  assert.equal(socket.ws.packets.length, 0)
+  assert.equal(socket.evmWallet.verified, null)
+  assert.deepEqual(f.events, [])
+})
+
 // --- P2a: receiving tips and tip intents ---
 
 const third = privateKeyToAccount(`0x${'33'.repeat(32)}`)
 const modified = socket => replies(socket, 'onEntityModified')
-// ServerNetwork runs in its own vm realm: copy its objects before a strict deep comparison
+// a JSON copy before a strict deep comparison (from when ServerNetwork ran in a vm realm of its own; it now runs in
+// this one, and the copy changes nothing the comparisons see)
 const plain = value => JSON.parse(JSON.stringify(value))
 
 test('evm tips: receiving needs a verified wallet, broadcasts only a boolean and is rate limited', async t => {
@@ -486,6 +513,22 @@ test('evm tips: an intent gives only the verified sender the opted-in recipient 
     f.network.onRequestEvmTipIntent(a, data)
   }
   assert.equal(a.ws.packets.length, 0)
+})
+
+test('evm tips: a verified player who has not opted in is no recipient', async t => {
+  const f = fixture(t, { evmGating: tipsEnabled })
+  const a = await f.connect('a')
+  const b = await f.connect('b')
+  await f.verify(a)
+  await f.verify(b, { signer: other })
+  clear(a)
+  f.network.onRequestEvmTipIntent(a, { id: 1, to: 'b', token: 'JPYC', amount: '100' })
+  assert.deepEqual(replies(a, 'onEvmTipIntent'), [{ id: 1, ok: false, reason: 'recipient_unavailable' }])
+  // opted in, the same player is
+  f.network.onSetEvmTipReceive(b, { enabled: true })
+  clear(a)
+  f.network.onRequestEvmTipIntent(a, { id: 2, to: 'b', token: 'JPYC', amount: '100' })
+  assert.equal(replies(a, 'onEvmTipIntent')[0].recipient, other.address)
 })
 
 test('evm tips: the same wallet on two connections cannot tip itself', async t => {
@@ -611,6 +654,22 @@ test('evm holdings: a read still pending when the same address signs in again as
   assert.deepEqual(plain(await pending), { verified: false, known: false, balance: 0 })
 })
 
+test('evm holdings: a read still pending when the same address signs in again the same way is dropped', async t => {
+  let release
+  const evmHoldings = { get: () => new Promise(resolve => (release = resolve)) }
+  const f = fixture(t, { evmHoldings })
+  const a = await f.connect('a')
+  await f.verify(a)
+  // on the sign-in chain, where nothing but the new sign-in tells the two reads apart
+  const pending = f.network.evmHolding('a', { chainId: 137, contract: `0x${'ab'.repeat(20)}`, standard: 'erc721' })
+  f.advance(5000)
+  await f.verify(a, { attempt: 2 })
+  assert.equal(a.evmWallet.verified, account.address)
+  assert.equal(a.evmWallet.verifiedContract, false)
+  release({ known: true, balance: 1 })
+  assert.deepEqual(plain(await pending), { verified: false, known: false, balance: 0 })
+})
+
 test('evm wallet: the zero address gets no sign-in challenge', async t => {
   const f = fixture(t)
   const a = await f.connect('a')
@@ -688,7 +747,7 @@ function holdingsFromEnv(t, env) {
   }
   const lines = []
   t.mock.method(console, 'warn', line => lines.push(line))
-  const f = fixture(t, { context: { process: { env }, createEvmRpcs: () => new Map([[137, rpc]]) } })
+  const f = fixture(t, { env, rpcs: () => new Map([[137, rpc]]) })
   const spec = (contract, tokenId) => ({ chainId: 137, contract, standard: 'erc1155', tokenId })
   return { f, calls, lines, spec }
 }
@@ -783,10 +842,14 @@ function fakeWatcher() {
 }
 function fakeTimers() {
   const pending = new Set()
+  // every delay the class asked for, in order
+  const delays = []
   return {
     pending,
+    delays,
     setTimeout: (fn, ms) => {
       const timer = { fn, ms }
+      delays.push(ms)
       pending.add(timer)
       return timer
     },
@@ -855,6 +918,38 @@ test('evm tip report: a ticket is the server copy of the intent, for its sender 
   assert.deepEqual(f.report(f.a, { ticket: late, txHash: hashOf(2) }), [
     { ticket: late, txHash: hashOf(2), state: 'failed', reason: 'unknown_ticket' },
   ])
+})
+
+// issueTipTicket: at the limit, the tickets ten minutes old or more (and not watched) are dropped first; only then is
+// one dropped to make room, an unused one before one that may be reported again
+test('evm tip report: at the limit of three tickets, one ten minutes old (600,000 ms, not 599,999) is dropped first, and an unused one is kept for it', async t => {
+  for (const age of [evm.TIP_TICKET_TTL_MS - 1, evm.TIP_TICKET_TTL_MS]) {
+    await t.test(`the oldest ticket ${age} ms old`, async t => {
+      const f = await tipFixture(t)
+      // the oldest: reported, and its result unconfirmed, so that it may be reported once more (retryable), which
+      // a ticket at the limit gives way after the unused ones
+      const old = f.ticket()
+      f.report(f.a, { ticket: old, txHash: hashOf(1) })
+      f.watcher.jobs.pop().onDone({ state: 'unverified' })
+      assert.equal(f.a.evmWallet.tickets.get(old).state, 'retryable')
+      f.advance(1000)
+      const unused = f.ticket()
+      const other = f.ticket()
+      f.advance(age - 1000)
+      const fourth = f.ticket()
+      if (age < evm.TIP_TICKET_TTL_MS) {
+        // not yet expired: the oldest unused ticket makes room
+        assert.deepEqual([...f.a.evmWallet.tickets.keys()], [old, other, fourth])
+        assert.equal(f.report(f.a, { ticket: unused, txHash: hashOf(2) })[0].reason, 'unknown_ticket')
+      } else {
+        // expired: it is dropped, and the unused ticket stays and can be reported
+        assert.deepEqual([...f.a.evmWallet.tickets.keys()], [unused, other, fourth])
+        assert.deepEqual(f.report(f.a, { ticket: unused, txHash: hashOf(2) }), [
+          { ticket: unused, txHash: hashOf(2), state: 'watching' },
+        ])
+      }
+    })
+  }
 })
 
 test('evm tip report: checks the ticket and the hash; malformed reports get no reply', async t => {
@@ -1070,6 +1165,35 @@ test('evm tip result: confirmed tips reply, fire a frozen tip event without addr
   assert.equal(f.chat[0].msg.kind, 'tip', 'the confirmation is a tip line, which no script can produce')
   assert.equal(f.chat[0].msg.body, 'Al ice tipped b 100 JPYC')
   assert.equal(f.a.evmWallet.tickets.has(ticket), false, 'the ticket is used up')
+})
+
+// tipConfirmed's `shown`: a name in the announcement is at most 32 code points (Array.from), so a character outside
+// the Basic Multilingual Plane is one, and the cut never leaves half of one
+test('evm tip result: an announced name is cut at 32 code points, a character outside the BMP at the cut kept whole', async t => {
+  const f = await tipFixture(t)
+  // 33 code points, 34 UTF-16 units: the 32nd is the emoji, the 33rd the `b`
+  f.a.player.data.name = `${'a'.repeat(31)}\u{1F600}b`
+  f.b.player.data.name = `${'c'.repeat(31)}\u{1F600}`
+  const ticket = f.ticket()
+  f.report(f.a, { ticket, txHash: hashOf(44) })
+  f.watcher.jobs.pop().onDone({ state: 'confirmed' })
+  assert.deepEqual(
+    f.chat.map(entry => entry.msg.body),
+    [`${'a'.repeat(31)}\u{1F600} tipped ${'c'.repeat(31)}\u{1F600} 100 JPYC`]
+  )
+})
+
+test('evm tip result: a tip announced to the world is not told to its recipient a second time', async t => {
+  const f = await tipFixture(t)
+  const ticket = f.ticket()
+  f.report(f.a, { ticket, txHash: hashOf(43) })
+  clear(f.b)
+  f.watcher.jobs.pop().onDone({ state: 'confirmed' })
+  assert.deepEqual(
+    f.chat.map(entry => entry.msg.body),
+    ['a tipped b 100 JPYC']
+  )
+  assert.deepEqual(replies(f.b, 'onChatAdded'), [])
 })
 
 test('evm tip result: a confirmed transaction is counted once, and only once confirmed', async t => {
@@ -1407,8 +1531,15 @@ test('evm tip announcements: three at once then one every three seconds; a sende
     ['c tipped b 100 JPYC', 'd tipped b 100 JPYC', 'e tipped b 100 JPYC']
   )
   assert.equal(f.timers.pending.size, 1, 'the fourth waits')
-  f.advance(3000)
+  // on a timer of three seconds; an announcement is earned back in three seconds, not one millisecond sooner
+  assert.deepEqual(f.timers.delays, [3000])
+  f.advance(2999)
   f.timers.runAll()
+  assert.equal(f.chat.length, 3, 'nothing at 2,999 ms')
+  assert.deepEqual(f.timers.delays, [3000, 3000], 'it waits again, three seconds')
+  f.advance(1)
+  f.timers.runAll()
+  assert.equal(f.chat.length, 4, 'one at 3,000 ms')
   assert.equal(f.chat.at(-1).msg.body, 'g tipped b 100 JPYC')
   assert.equal(f.timers.pending.size, 0)
   // the same sender again within 30 s: only the recipient hears about it, worded as private
@@ -1424,6 +1555,43 @@ test('evm tip announcements: three at once then one every three seconds; a sende
   f.advance(30_000)
   confirm(senders[0])
   assert.equal(f.chat.length, 5)
+})
+
+// announceTip: at most TIP_ANNOUNCE_QUEUE (20) announcements wait. One that comes while twenty wait is not queued:
+// the newest is the one the world is not told, and its recipient alone hears of it, in the private wording (as for a
+// sender inside their 30 s). The tip itself was counted, and its event fired, before it was announced (tipConfirmed)
+test('evm tip announcements: at most 20 wait; with 20 waiting the next is told to its recipient alone, and the 20 go out in order, one every three seconds', async t => {
+  const f = await tipFixture(t)
+  clear(f.b)
+  const announce = n =>
+    f.network.announceTip({ fromId: `p${n}`, toPlayerId: 'b', body: `line ${n}`, privateBody: `(only you) line ${n}` })
+  const lines = count => Array.from({ length: count }, (_, i) => `line ${i + 1}`)
+  // three at once, then twenty wait
+  for (let n = 1; n <= 23; n++) announce(n)
+  assert.deepEqual(
+    f.chat.map(entry => entry.msg.body),
+    lines(3)
+  )
+  assert.equal(f.network.tipAnnounce.queue.length, evm.TIP_ANNOUNCE_QUEUE)
+  assert.deepEqual(replies(f.b, 'onChatAdded'), [])
+  announce(24)
+  assert.equal(f.network.tipAnnounce.queue.length, 20)
+  const notes = replies(f.b, 'onChatAdded')
+  assert.equal(notes.length, 1)
+  assert.equal(notes[0].body, '(only you) line 24')
+  assert.equal(notes[0].kind, 'tip')
+  assert.equal(notes[0].fromId, null)
+  // the twenty go out one every three seconds, in the order they came; the 24th never does
+  for (let i = 0; i < 20; i++) {
+    f.advance(3000)
+    f.timers.runAll()
+  }
+  assert.deepEqual(
+    f.chat.map(entry => entry.msg.body),
+    lines(23)
+  )
+  assert.equal(f.timers.pending.size, 0)
+  assert.deepEqual(f.timers.delays, Array(20).fill(3000))
 })
 
 test('evm tips: a disconnect drops the tickets and cancels the jobs; invalidation keeps watched tickets', async t => {
@@ -1486,6 +1654,20 @@ test('evm tips: stopping for a fatal error stops the watcher and the announcemen
   const before = f.events.length
   f.network.onTipResult(f.a, 'x', hashOf(1), { state: 'confirmed' })
   assert.equal(f.events.length, before)
+})
+
+test('evm tips: a watched tip whose result comes after a fatal stop is neither counted, told nor announced', async t => {
+  const f = await tipFixture(t)
+  const ticket = f.ticket()
+  f.report(f.a, { ticket, txHash: hashOf(42) })
+  const [job] = f.watcher.jobs
+  f.network.stopForFatal()
+  clear(f.a)
+  const before = f.events.length
+  job.onDone({ state: 'confirmed' })
+  assert.equal(f.events.length, before)
+  assert.deepEqual(replies(f.a, 'onEvmTipStatus'), [])
+  assert.equal(f.chat.length, 0)
 })
 
 test('evm tips: a revoke that reaches the server before the report keeps the payment watched', async t => {

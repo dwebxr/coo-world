@@ -24,6 +24,8 @@ export const SYSTEM_WORLD = '../usr/local/bin'
 export const LINK_WORLD = 'world/link/public'
 export const LINK_PATH = `${WORLD_PATH}/link`
 export const LINK_TARGET = '/app/build'
+// where --model=nonroot keeps a `.env` file that alone holds WORLD (a volume of its own; DOTENV_FLOW_PATH names it)
+export const SETTINGS_PATH = '/settings'
 // The lines --model=nonroot looks for, as parts of a line. test/imageCheck.test.js holds each to its source.
 export const ENTRYPOINT_LINES = {
   // scripts/coo-entrypoint.sh: say "entries given to 1001:1001 under $dir: ${#given}"
@@ -32,6 +34,9 @@ export const ENTRYPOINT_LINES = {
   modes: '[entrypoint] entries given u+rw (files) or u+rwx (folders) under ',
   // scripts/coo-entrypoint.sh: say "started as uid $uid, not as root: nothing under $dir changes owner, …"
   notRoot: '[entrypoint] started as uid ',
+  // scripts/coo-entrypoint.sh (check_database): die "$who cannot read and write $db; not starting", with $who
+  // `uid $uid` for a container that was not started as root
+  noDatabase: ' cannot read and write ',
   // scripts/coo-world-folder.mjs: `[entrypoint] refused: ${result.reason}`, the reason from scripts/lib/worldFolder.mjs:
   // `WORLD=${JSON.stringify(world)} resolves to ${folder}: ${why}`
   refused: '[entrypoint] refused: WORLD=',
@@ -207,12 +212,16 @@ export function runNames(id) {
     'refused',
     'imagefiles',
     'systemworld',
+    'writeenv',
+    'dotenv',
+    'otheruserdb',
   ]
   return {
     prefix,
     image: `${prefix}:check`,
     volume: `${prefix}-world`,
     freshVolume: `${prefix}-fresh`,
+    settingsVolume: `${prefix}-settings`,
     containers: Object.fromEntries(roles.map(role => [role, `${prefix}-${role}`])),
   }
 }
@@ -644,7 +653,8 @@ export function tailOf(text, lines = 40, characters = 6000) {
  * stopped container's log fails the stop, whatever the exit code (the handler still exits 0 after a failed
  * stopWorld or close, and a failed write is retried before the final save gives up). Each is quoted from where it
  * is printed. test/imageCheck.test.js holds every part to its source and fails on a log call in installShutdown
- * or on the final save's path in ServerNetwork.js that this list neither forbids nor its own list allows.
+ * or on the final save's path (src/server/network/persistence.js, and the users' rows in
+ * src/core/systems/ServerNetwork.js) that this list neither forbids nor its own list allows.
  */
 export const NOT_STOPPED_OR_SAVED = [
   // src/server/shutdown.js:31   log.error(`[server] ${signal} again: exiting without waiting for the final save`)
@@ -660,18 +670,18 @@ export const NOT_STOPPED_OR_SAVED = [
   '[server] close failed',
   // src/server/shutdown.js:68   log.error(`[server] final save failed: ${briefError(err)}`)
   '[server] final save failed',
-  // src/core/systems/ServerNetwork.js:773-774 (flushBeforeExit)
+  // src/server/network/persistence.js:273-274 (flushBeforeExit)
   //   console.error(`[network] not persisted: blueprints=${…} apps=${…} config=${…} users=${…} storage=${…}`)
   '[network] not persisted',
-  // src/core/systems/ServerNetwork.js:703 (saveDirty, a blueprint or app row)
+  // src/server/network/persistence.js:211 (saveDirty, a blueprint or app row)
   //   console.error(`[network] error saving ${table} ${id}: ${briefError(err)}`)
-  // src/core/systems/ServerNetwork.js:805 (saveConfig, the settings or the spawn)
+  // src/server/network/persistence.js:305 (saveConfig, the settings or the spawn)
   //   this.logOnce(this, `config:${key}`, `[network] error saving ${key}: ${briefError(err)}`)
   '[network] error saving ',
-  // src/core/systems/ServerNetwork.js:783 (saveConfig: the row was never read, and nothing of it is saved from here)
+  // src/server/network/persistence.js:283 (saveConfig: the row was never read, and nothing of it is saved from here)
   //   this.logOnce(this, `config-unloaded:${key}`, `[network] ${key} was not loaded; changes will not be saved`)
   'was not loaded; changes will not be saved',
-  // src/core/systems/ServerNetwork.js:927-928 (userRows' onFailure: a user's row the database refused)
+  // src/core/systems/ServerNetwork.js:679-680 (userRows' onFailure: a user's row the database refused)
   //   console.error(`[network] ${columns.join(', ')} of user ${…} not stored (kept in memory; written again …`)
   'not stored (kept in memory',
   // src/server/Storage.js:291 (the script storage file, which flushBeforeExit flushes through Storage.flush)
@@ -681,7 +691,8 @@ export const NOT_STOPPED_OR_SAVED = [
 
 /**
  * What a stop has to show, for a signal and the timeout `docker stop` was given.
- * The two required lines are the server's own (src/server/shutdown.js, ServerNetwork.flushBeforeExit); the forbidden
+ * The two required lines are the server's own (src/server/shutdown.js, and flushBeforeExit in
+ * src/server/network/persistence.js); the forbidden
  * ones are NOT_STOPPED_OR_SAVED.
  */
 export function stopExpectation({ signal, timeoutS }) {
@@ -803,9 +814,9 @@ const SIMULATED_CONFIG = {
   },
 }
 // --model=nonroot: how many entries the entrypoint of each container gives to 1001:1001, in a run that goes well
-const SIMULATED_GIVEN = { sigterm: 23, sigint: 1, perms: 1, restart: 0, port: 1 }
+const SIMULATED_GIVEN = { sigterm: 23, sigint: 1, perms: 1, restart: 0, port: 1, dotenv: 1 }
 // and how many it gave owner read and write
-const SIMULATED_MODES = { sigterm: 0, sigint: 0, perms: 2, restart: 0, port: 0 }
+const SIMULATED_MODES = { sigterm: 0, sigint: 0, perms: 2, restart: 0, port: 0, dotenv: 0 }
 // --model=nonroot: the containers that end by themselves with exit code 1, and the refusals among them
 const SIMULATED_REFUSED = {
   refused: [REFUSED_WORLD, `/app/${REFUSED_WORLD}`, "that is the image's own code (at or under /app/build)"],
@@ -854,12 +865,19 @@ export function simulatedDocker({
   // a container's role is the last part of its name (runNames): `image-check-<id>-<role>`
   const roleOf = name => String(name ?? '').slice(String(name ?? '').lastIndexOf('-') + 1)
   // --model=nonroot: the containers that end by themselves, with exit code 1
-  const exits = name => nonroot && (roleOf(name) === 'otheruser' || Object.hasOwn(SIMULATED_REFUSED, roleOf(name)))
+  const exits = name =>
+    nonroot && (['otheruser', 'otheruserdb'].includes(roleOf(name)) || Object.hasOwn(SIMULATED_REFUSED, roleOf(name)))
   const nonrootLog = role => {
     if (role === 'otheruser') {
       return [
         `${ENTRYPOINT_LINES.notRoot}2000, not as root: nothing under ${WORLD_PATH} changes owner, and the command runs as that user`,
         `${STARTUP_FAILED}Error: EACCES: permission denied, mkdir '${WORLD_PATH}/assets'`,
+      ]
+    }
+    if (role === 'otheruserdb') {
+      return [
+        `${ENTRYPOINT_LINES.notRoot}2000, not as root: nothing under ${WORLD_PATH} changes owner, and the command runs as that user`,
+        `[entrypoint] uid 2000${ENTRYPOINT_LINES.noDatabase}${WORLD_PATH}/db.sqlite; not starting`,
       ]
     }
     if (Object.hasOwn(SIMULATED_REFUSED, role)) {
@@ -1516,6 +1534,47 @@ export async function runImageCheck({
       lines: [[refusal(SYSTEM_WORLD, '/usr/local/bin')]],
     })
     await unchangedUnder(system, '/usr')
+
+    // 11. WORLD in a `.env` file only, not in the container's environment. The file is on a volume of its own, at
+    // SETTINGS_PATH, where DOTENV_FLOW_PATH sends dotenv-flow (the server reads its .env files with it; a file
+    // mounted at /app/.env is read the same way, from the working directory). The entrypoint has to read WORLD as
+    // the server will: the world folder is made and given, and the server is PID 1 as 1001:1001. An entrypoint that
+    // looked at its environment only would run the server as root here. (Left running: the cleanup removes it.)
+    await createVolume(names.settingsVolume)
+    const writeenv = await throwaway('writeenv', {
+      user: '0',
+      entrypoint: 'sh',
+      volume: names.settingsVolume,
+      worldPath: SETTINGS_PATH,
+      command: ['-c', `printf 'WORLD=%s\\n' ${WORLD_NAME} > ${SETTINGS_PATH}/.env`],
+    })
+    if (writeenv.code !== 0) {
+      throw new StepFailed(`writing ${SETTINGS_PATH}/.env exited ${writeenv.code}: ${said(writeenv)}`)
+    }
+    const { WORLD: inFileOnly, ...withoutWorld } = env
+    const dotenv = await startAndWait('dotenv', {
+      how: `without WORLD in its environment: only ${SETTINGS_PATH}/.env (WORLD=${inFileOnly}, found through DOTENV_FLOW_PATH) holds it; no volume at the world's path`,
+      volume: names.settingsVolume,
+      worldPath: SETTINGS_PATH,
+      env: { ...withoutWorld, DOTENV_FLOW_PATH: SETTINGS_PATH },
+    })
+    await observe(dotenv)
+    await entrypointLines(dotenv, { given: { atLeast: 1, why: 'the entrypoint made the world folder, as root' } })
+    await ownership(dotenv)
+
+    // 12. started as another user on the first volume, whose db.sqlite is 1001's: that user could not read and write
+    // it (SQLite would open it read-only at best, and nothing would be saved). The entrypoint says so and ends with
+    // 1; the server is not started
+    await startAndExpectExit('otheruserdb', {
+      how: `started with --user ${OTHER_USER} on the volume ${names.volume}, whose db.sqlite belongs to ${SERVICE_ID}:${SERVICE_ID}`,
+      user: OTHER_USER,
+      volume: names.volume,
+      exitCode: 1,
+      lines: [
+        [`${ENTRYPOINT_LINES.notRoot}2000, not as root`],
+        [`[entrypoint] uid 2000${ENTRYPOINT_LINES.noDatabase}${WORLD_PATH}/db.sqlite`],
+      ],
+    })
   }
 
   try {

@@ -55,7 +55,13 @@
 //            - `-e WORLD=build`: exit code 1 with the entrypoint's `refused` line; `docker diff` of that container
 //              shows nothing at or under /app/build, and a throw-away root container of the image finds nothing
 //              there that is not root's;
-//            - `-e WORLD=../usr/local/bin`: exit code 1 with the refusal; `docker diff` shows nothing under /usr.
+//            - `-e WORLD=../usr/local/bin`: exit code 1 with the refusal; `docker diff` shows nothing under /usr;
+//            - WORLD in a `.env` file only (written to a volume at /settings by a throw-away root container, and
+//              found through `-e DOTENV_FLOW_PATH=/settings`; no WORLD in the container's environment): healthy,
+//              PID 1 is `node build/index.js` with 1001 as all its uids and gids, the entrypoint's line says it gave
+//              at least one entry under /app/world, and nothing there is not 1001's;
+//            - `--user 2000:2000` on the first volume, whose db.sqlite is 1001's: exit code 1 with the entrypoint's
+//              `uid 2000 cannot read and write /app/world/db.sqlite` line, not healthy.
 // `--dry-run` prints the docker commands of a run of the model in which every step goes well, in order, and runs
 // none.
 //

@@ -6,7 +6,8 @@
 // recorded and done as `chgrp -h` to the test's own group; and `find` is the real find with 1001 meaning the test's
 // own uid and gid. So "not 1001:1001's" is here "in another group of the test user", and the uid side of the test is
 // never "not theirs". `node` is the real node, with the image's path /app/scripts/coo-world-folder.mjs mapped to this
-// checkout's.
+// checkout's; it reads the .env files of the working directory as the server does (the real dotenv-flow), so every
+// run here has the sandbox as its working directory, where a test may put a `.env`.
 //
 // The script reaches folders outside /app through `..` in WORLD (path.join('/app/', '../tmp/x') is /tmp/x), so it
 // needs no switch for tests, and nothing here touches /app: the refused folders are refused before anything is
@@ -83,12 +84,20 @@ function sandbox() {
       .map(line => JSON.parse(line))
   }
   const PATH = [bin, path.dirname(process.execPath), '/usr/bin', '/bin'].join(path.delimiter)
-  // `world` set to undefined leaves WORLD out of the environment
-  const run = (shell, { world, uid = 0, chown = 'apply', chmod = 'real', args = COMMAND } = {}) => {
+  // `world` set to undefined leaves WORLD out of the environment. `dotenv`: the text of the `.env` file in the
+  // working directory (none when null); `extra`: more of the environment (DB_URI).
+  const run = (
+    shell,
+    { world, uid = 0, chown = 'apply', chmod = 'real', args = COMMAND, dotenv = null, extra = {} } = {}
+  ) => {
     fs.rmSync(path.join(dir, 'calls.jsonl'), { force: true })
     const env = { PATH, STUB_DIR: dir, STUB_UID: String(uid), STUB_CHOWN: chown, STUB_CHMOD: chmod, HOME: dir }
     if (world !== undefined) env.WORLD = world
-    const out = spawnSync(shell, [script, ...args], { encoding: 'utf8', env, timeout: 30_000 })
+    Object.assign(env, extra)
+    const envFile = path.join(dir, '.env')
+    if (dotenv === null) fs.rmSync(envFile, { force: true })
+    else fs.writeFileSync(envFile, dotenv)
+    const out = spawnSync(shell, [script, ...args], { encoding: 'utf8', env, cwd: dir, timeout: 30_000 })
     return { status: out.status, stdout: out.stdout, stderr: out.stderr, calls: calls() }
   }
   return { dir, run, remove: () => fs.rmSync(dir, { recursive: true, force: true }) }
@@ -168,6 +177,10 @@ const checks = (dir, db = null, dbDir = dir) => [
     : []),
 ]
 const modeOf = file => fs.statSync(file).mode & 0o7777
+const notRoot = (uid, dir) =>
+  `[entrypoint] started as uid ${uid}, not as root: nothing under ${dir} changes owner, and the command runs as that user\n`
+const postgresLine = dir =>
+  `[entrypoint] DB_URI names a PostgreSQL database: ${dir}/db.sqlite is not looked at (the server does not open it)\n`
 // a sandbox whose temp folder is not under a system tree (where every world would be refused), or a reason
 function usableBox() {
   const box = sandbox()
@@ -487,6 +500,150 @@ for (const shell of SHELLS) {
     }
   })
 
+  test(`the entrypoint (${shell}): a WORLD that only a .env file holds is the server's WORLD, and is treated like one`, t => {
+    const reason = skipReason() ?? (available(shell) ? null : `${shell} is not installed`)
+    if (reason) return skipOrFail(t, reason)
+    const { box, reason: tmp } = usableBox()
+    if (tmp) return skipOrFail(t, tmp)
+    try {
+      const world = path.join(box.dir, 'from-file')
+      const other = path.join(box.dir, 'from-env')
+      // not in the environment, in the file: as root the folder is made and given, and the command is never run as
+      // root (it goes through su-exec)
+      const out = box.run(shell, { world: undefined, dotenv: `WORLD=${worldFor(world)}\n` })
+      assert.equal(out.status, 0, out.stderr)
+      assert.equal(out.stderr, '')
+      assert.match(out.stdout, new RegExp(`^\\[entrypoint\\] entries given to 1001:1001 under ${world}: \\d+\\n`))
+      assert.ok(fs.statSync(world).isDirectory())
+      assert.deepEqual(names(out.calls, 'su-exec'), [...checks(world), ['1001:1001', ...COMMAND]])
+      assert.deepEqual(names(out.calls, 'coo-test-command'), [], 'not run as whoever started the container')
+      // ... and started as another user, it is that folder the line names
+      const asOther = box.run(shell, { world: undefined, uid: 2000, dotenv: `WORLD=${worldFor(world)}\n` })
+      assert.equal(asOther.stdout, notRoot(2000, world))
+      assert.deepEqual(asOther.calls, [['id', '-u'], COMMAND])
+      // a refused folder is refused from a file too, before anything is asked or run
+      const refused = box.run(shell, { world: undefined, dotenv: 'WORLD=build\n' })
+      assert.equal(refused.status, 1)
+      assert.ok(
+        refused.stderr.startsWith('[entrypoint] refused: WORLD="build" resolves to /app/build: '),
+        refused.stderr
+      )
+      assert.deepEqual(refused.calls, [])
+      // the environment wins over the file, as it does for the server
+      const both = box.run(shell, { world: worldFor(other), dotenv: `WORLD=${worldFor(world)}\n` })
+      assert.equal(both.status, 0, both.stderr)
+      assert.match(both.stdout, new RegExp(`^\\[entrypoint\\] entries given to 1001:1001 under ${other}: `))
+      // ... an empty one too: the server takes WORLD for not set then, and so does the entrypoint
+      const empty = box.run(shell, { world: '', dotenv: `WORLD=${worldFor(world)}\n` })
+      assert.equal(empty.status, 0, empty.stderr)
+      assert.deepEqual(empty.calls, [COMMAND])
+      assert.equal(empty.stdout, '')
+      // a file without WORLD, and a file that is no .env text at all: no WORLD, the command at once
+      for (const dotenv of ['PORT=3000\n', '\u0000\u0001 not = a "file\n']) {
+        const none = box.run(shell, { world: undefined, dotenv })
+        assert.equal(none.status, 0, none.stderr)
+        assert.deepEqual(none.calls, [COMMAND])
+        assert.equal(none.stderr, '')
+      }
+    } finally {
+      box.remove()
+    }
+  })
+
+  test(`the entrypoint (${shell}): with PostgreSQL chosen by DB_URI, a db.sqlite left in the world is not looked at`, t => {
+    const reason = skipReason() ?? (available(shell) ? null : `${shell} is not installed`)
+    if (reason) return skipOrFail(t, reason)
+    const { box, reason: tmp } = usableBox()
+    if (tmp) return skipOrFail(t, tmp)
+    try {
+      // a db.sqlite the server could not write (a link to a read-only file), and one that leads nowhere
+      const world = path.join(box.dir, 'world')
+      fs.mkdirSync(world)
+      const elsewhere = path.join(box.dir, 'archived.sqlite')
+      fs.writeFileSync(elsewhere, 'x')
+      fs.chmodSync(elsewhere, 0o400)
+      const db = path.join(world, 'db.sqlite')
+      const cases = [
+        [elsewhere, { extra: { DB_URI: 'postgres://db.internal/world' } }],
+        [elsewhere, { dotenv: 'DB_URI=postgresql://db.internal/world\n' }],
+        [path.join(box.dir, 'gone.sqlite'), { extra: { DB_URI: 'postgresql://db.internal/world' } }],
+      ]
+      for (const [target, how] of cases) {
+        fs.rmSync(db, { force: true })
+        fs.symlinkSync(target, db)
+        const out = box.run(shell, { world: worldFor(world), ...how })
+        assert.equal(out.status, 0, out.stderr)
+        assert.equal(out.stdout, lines(world, 0, 0) + postgresLine(world))
+        assert.deepEqual(names(out.calls, 'su-exec'), [...checks(world), ['1001:1001', ...COMMAND]])
+        const asOther = box.run(shell, { world: worldFor(world), uid: 2000, ...how })
+        assert.equal(asOther.status, 0, asOther.stderr)
+        assert.equal(asOther.stdout, notRoot(2000, world) + postgresLine(world))
+        assert.deepEqual(asOther.calls, [['id', '-u'], COMMAND])
+      }
+      // any other DB_URI, or none: the server opens db.sqlite, and this one (it leads nowhere) stops the start
+      for (const extra of [{}, { DB_URI: '' }, { DB_URI: 'mysql://db.internal/world' }, { DB_URI: 'postgres:/x' }]) {
+        const out = box.run(shell, { world: worldFor(world), extra })
+        assert.equal(out.status, 1, JSON.stringify(extra))
+        assert.ok(out.stderr.endsWith(`[entrypoint] 1001:1001 cannot read and write ${db}; not starting\n`))
+        assert.deepEqual(names(out.calls, 'su-exec').at(-1).slice(0, 2), ['1001:1001', 'test'])
+      }
+      assert.equal(modeOf(elsewhere), 0o400)
+    } finally {
+      box.remove()
+    }
+  })
+
+  test(`the entrypoint (${shell}): started as another user that could not read and write the database, the command is not run`, t => {
+    const reason = skipReason() ?? (available(shell) ? null : `${shell} is not installed`)
+    if (reason) return skipOrFail(t, reason)
+    const { box, reason: tmp } = usableBox()
+    if (tmp) return skipOrFail(t, tmp)
+    try {
+      const world = path.join(box.dir, 'world')
+      fs.mkdirSync(world)
+      const db = path.join(world, 'db.sqlite')
+      fs.writeFileSync(db, 'x')
+      // a database this user may only read (restored by someone else, say): nothing is repaired, nothing is run
+      fs.chmodSync(db, 0o400)
+      const readOnly = box.run(shell, { world: worldFor(world), uid: 2000 })
+      assert.equal(readOnly.status, 1)
+      assert.equal(readOnly.stdout, notRoot(2000, world))
+      assert.equal(readOnly.stderr, `[entrypoint] uid 2000 cannot read and write ${db}; not starting\n`)
+      assert.deepEqual(readOnly.calls, [['id', '-u']], 'no chown, no chmod, no su-exec, and not the command')
+      assert.equal(modeOf(db), 0o400)
+      // one it may write, in a folder it may not: SQLite could not keep its journal there
+      fs.chmodSync(db, 0o600)
+      fs.chmodSync(world, 0o500)
+      try {
+        const locked = box.run(shell, { world: worldFor(world), uid: 2000 })
+        assert.equal(locked.status, 1)
+        assert.equal(
+          locked.stderr,
+          `[entrypoint] uid 2000 cannot write or search ${world}, the folder of the database (${db}): SQLite keeps its journal there; not starting\n`
+        )
+        assert.deepEqual(locked.calls, [['id', '-u']])
+      } finally {
+        fs.chmodSync(world, 0o700)
+      }
+      // one it can read and write, in a folder it can write: run, as that user, with nothing else asked
+      const fine = box.run(shell, { world: worldFor(world), uid: 2000 })
+      assert.equal(fine.status, 0, fine.stderr)
+      assert.deepEqual(fine.calls, [['id', '-u'], COMMAND])
+      // no database yet in a folder it cannot write: left to the server's own start-up, which says so
+      fs.rmSync(db)
+      fs.chmodSync(world, 0o500)
+      try {
+        const fresh = box.run(shell, { world: worldFor(world), uid: 2000 })
+        assert.equal(fresh.status, 0, fresh.stderr)
+        assert.deepEqual(fresh.calls, [['id', '-u'], COMMAND])
+      } finally {
+        fs.chmodSync(world, 0o700)
+      }
+    } finally {
+      box.remove()
+    }
+  })
+
   test(`the entrypoint (${shell}): a missing world folder is made; one that cannot be made stops the start`, t => {
     const reason = skipReason() ?? (available(shell) ? null : `${shell} is not installed`)
     if (reason) return skipOrFail(t, reason)
@@ -622,6 +779,14 @@ test('the Dockerfile runs this script as its entrypoint, as root, and the server
     /\nENTRYPOINT \["\/usr\/local\/bin\/coo-entrypoint\.sh"\]\nCMD \["node", "build\/index\.js"\]\n/
   )
   assert.match(production, /\n {2}CMD curl -fsS "http:\/\/127\.0\.0\.1:\$\{PORT:-3000\}\/health" \|\| exit 1\n/)
+  // what the image holds can be read by a user that does not own it, whatever modes the build context had: after
+  // the last COPY, and only where a bit is missing
+  const lastCopy = production.lastIndexOf('\nCOPY ')
+  const readable = production.indexOf(
+    '\nRUN find /app \\( -type f ! -perm -444 -o -type d ! -perm -555 \\) -exec chmod a+rX {} +\n'
+  )
+  assert.ok(readable > lastCopy, 'the modes are given after everything was copied')
+  assert.ok(!/chown/.test(production), 'nothing in the image is given to nodeuser')
   // the entrypoint gives the rights up itself, after the chown: no USER, and no VOLUME
   assert.ok(!/^USER /m.test(dockerfile))
   assert.ok(!/^VOLUME /m.test(dockerfile))
@@ -630,6 +795,16 @@ test('the Dockerfile runs this script as its entrypoint, as root, and the server
   assert.ok(!ignored.some(line => /^(scripts|\*\.sh|scripts\/.*|\*\.mjs)$/.test(line.trim())))
   // the decision it runs is in the image at the path it names: scripts/ is copied to /app/scripts
   assert.match(production, /\nCOPY --from=builder \/app\/scripts \.\/scripts\n/)
-  assert.ok(fs.readFileSync(script, 'utf8').includes('node /app/scripts/coo-world-folder.mjs'))
+  assert.ok(fs.readFileSync(script, 'utf8').includes('node /app/scripts/coo-world-folder.mjs && printf .'))
+  assert.ok(fs.readFileSync(script, 'utf8').includes('node /app/scripts/coo-world-folder.mjs --database'))
+  // ... and what it imports to read the .env files is a dependency the production stage keeps (`npm prune
+  // --omit=dev` leaves `dependencies`), the one the server itself reads them with
+  assert.match(
+    fs.readFileSync(path.join(root, 'scripts/coo-world-folder.mjs'), 'utf8'),
+    /await import\('dotenv-flow\/config'\)/
+  )
+  assert.match(fs.readFileSync(path.join(root, 'src/server/bootstrap.js'), 'utf8'), /\nimport 'dotenv-flow\/config'\n/)
+  assert.ok(JSON.parse(fs.readFileSync(path.join(root, 'package.json'), 'utf8')).dependencies['dotenv-flow'])
+  assert.match(production, /\nCOPY --from=builder \/app\/node_modules \.\/node_modules\n/)
   assert.ok(fs.existsSync(path.join(root, 'scripts/coo-world-folder.mjs')))
 })

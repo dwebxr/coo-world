@@ -37,6 +37,12 @@ COPY --from=builder /app/src ./src
 COPY --from=builder /app/package*.json ./
 COPY --from=builder /app/scripts ./scripts
 
+# What was copied is root's, and the server reads it as nodeuser: every file has to be readable, every folder
+# readable and searchable, by a user that is not its owner. COPY keeps the modes the files had (in the build context,
+# or as npm unpacked them): a file of mode 0600 in the checkout the image is built from would be in the image as one
+# only root can read. Only entries that lack those bits are changed, so this layer holds those and nothing else.
+RUN find /app \( -type f ! -perm -444 -o -type d ! -perm -555 \) -exec chmod a+rX {} +
+
 # Set build argument and environment variable
 ARG COMMIT_HASH=local
 ENV COMMIT_HASH=${COMMIT_HASH:-local} \

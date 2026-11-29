@@ -9,8 +9,13 @@
 # folder. This script itself starts as root and gives root up at its `exec`; a `docker exec` and the image's health
 # check still run as root.
 #
-#   WORLD empty or unset     the command is run at once, as whoever started the container, and nothing is looked
-#                            at: the server says `[envs] WORLD not set` itself and exits 1. No default is made up.
+#   the settings            WORLD and DB_URI are read as the server will read them: from the environment, and then
+#                            from the .env files of the working directory (a mounted /app/.env), by
+#                            /app/scripts/coo-world-folder.mjs, which says how and where that differs. The image
+#                            itself holds no .env file.
+#   WORLD empty or unset     there and in the .env files alike: the command is run at once, as whoever started the
+#                            container, and nothing is looked at: the server says `[envs] WORLD not set` itself and
+#                            exits 1. No default is made up.
 #   the world folder         decided by /app/scripts/coo-world-folder.mjs (scripts/lib/worldFolder.mjs says how):
 #                            WORLD joined to /app/ as the server joins it, then RESOLVED (links followed, as `mkdir`
 #                            and `find` would follow them). The resolved folder is what is created, given away and
@@ -29,12 +34,16 @@
 #                              owned by 1001 with that mode it would open read-only, and nothing would be saved);
 #                            - one line each says how many entries that were (0 included);
 #                            - as 1001:1001 itself, the folder has to be writable and searchable, and db.sqlite, if it
-#                              is there, readable and writable.
+#                              is there, readable and writable, in a folder that is writable and searchable (not
+#                              looked at when DB_URI names a PostgreSQL database: the server does not open it then).
 #                            If any of that fails the script exits 1, naming the folder or the file: the command is
 #                            never run as root, nor started where it could not save. Then `exec su-exec 1001:1001` it.
-#   started as another user  (`docker run --user`, a platform that sets a uid) nothing can be given away: the command
-#                            is run at once as that user, and the server's own start-up reports a folder it cannot
-#                            write (`[server] start-up failed; exiting with code 1: … EACCES …`).
+#   started as another user  (`docker run --user`, a platform that sets a uid) nothing can be given away or repaired.
+#                            The same checks of db.sqlite are made as that user, if the file is there: a database
+#                            it cannot read and write, or whose folder it cannot write, would open read-only, and
+#                            the script exits 1 instead. Otherwise the command is run as that user, and the server's
+#                            own start-up reports a world folder it cannot write
+#                            (`[server] start-up failed; exiting with code 1: … EACCES …`).
 #
 # Why on every start, and not only when the top folder is someone else's: a file root wrote later under a folder that
 # is already 1001's (a root shell in the container, a restore) would otherwise stay root's. A root-owned db.sqlite
@@ -47,10 +56,12 @@
 # - `find` does not follow symbolic links (no -L, no -H), and `chown -h` changes a link itself, never what it points
 #   to. So a link inside the world folder to something outside it gives nothing outside away. Modes are changed on
 #   regular files and folders only (`-type f`, `-type d`: a link is neither), since `chmod` would follow a link.
-# - `-xdev` keeps `find` on the file system of the world folder. When the folder is a mount point (a volume), that
-#   file system is the volume's, and everything on it is covered. A file system mounted BELOW the world folder is not
-#   entered: its top folder (the mount point as seen from here) is given to 1001:1001, nothing on it is. If even that
-#   top folder cannot be given away (mounted read-only), the start stops like any failed chown.
+# - `-xdev` keeps `find` on the device of the world folder. When the folder is a mount point (a volume), that is
+#   the volume's, and everything on it is covered. What is mounted BELOW the world folder is entered or not by its
+#   device number, which is all `-xdev` compares: another disk or a tmpfs is not entered (its top folder, the mount
+#   point as seen from here, is given to 1001:1001, nothing on it is; if even that cannot be given away, mounted
+#   read-only, the start stops like any failed chown). A bind mount or a Docker volume whose files are on the SAME
+#   device as the world folder's is entered and given away like the rest of the world.
 # - The decision, the walk and the server's use of the path are not one atomic step: something writing the world's
 #   file system in between could swap a link into it. Nothing else runs in the container before the server, and on a
 #   Fly volume attached to one machine nothing else writes the volume at that moment.
@@ -71,22 +82,61 @@ die() {
 
 [ "$#" -gt 0 ] || die "no command to run"
 
-if [ -z "${WORLD:-}" ]; then
-  exec "$@"
-fi
-
-# The folder, or exit 1 with the reason. The trailing dot keeps a line break at the end of the name through
-# `$(...)`, which drops trailing line breaks.
+# The folder, or why there is none (coo-world-folder.mjs: 1 refused, 2 the decision failed, 3 no WORLD). The trailing
+# dot keeps a line break at the end of the name through `$(...)`, which drops trailing line breaks.
 world_folder() {
   node /app/scripts/coo-world-folder.mjs && printf .
 }
-dir="$(world_folder)" || die "not starting: WORLD names no folder that may be given to 1001:1001 (why: above)"
+status=0
+dir="$(world_folder)" || status=$?
+case "$status" in
+  0) ;;
+  3) exec "$@" ;;
+  1) die "not starting: WORLD names no folder that may be given to 1001:1001 (why: above)" ;;
+  *) die "not starting: the world folder could not be worked out (exit code $status of the decision; why: above)" ;;
+esac
 dir="${dir%.}"
 [ -n "$dir" ] || die "not starting: no world folder was worked out from WORLD"
+
+# What the server needs of db.sqlite before it can save, tried as the user the command will run as: `try` runs a
+# command as that user, and $who names them. A database that cannot be written, or one in a folder that cannot,
+# loads all the same, and then no change is saved: the server is not started on one. Not looked at when the server
+# would open PostgreSQL instead (the same decision as its own, on the same settings).
+check_database() {
+  db="$dir/db.sqlite"
+  if [ -e "$db" ] || [ -L "$db" ]; then
+    kind="$(node /app/scripts/coo-world-folder.mjs --database)" ||
+      die "could not tell which database the server would open; not starting"
+    case "$kind" in
+      sqlite) ;;
+      postgres)
+        say "DB_URI names a PostgreSQL database: $db is not looked at (the server does not open it)"
+        return 0
+        ;;
+      *) die "could not tell which database the server would open (got: $kind); not starting" ;;
+    esac
+    { try test -r "$db" && try test -w "$db"; } ||
+      die "$who cannot read and write $db; not starting"
+    # SQLite keeps its journal beside the database it has open, which is beside the file a link leads to when
+    # db.sqlite is one.
+    db_real=$(readlink -f "$db") || die "$db cannot be resolved; not starting"
+    # (the folder by cutting the name off, not by `dirname` in a command substitution: that would drop a newline a
+    # folder's name ends with, and the check would look at another folder)
+    db_dir=${db_real%/*}
+    [ -n "$db_dir" ] || db_dir=/
+    { try test -w "$db_dir" && try test -x "$db_dir"; } ||
+      die "$who cannot write or search $db_dir, the folder of the database ($db): SQLite keeps its journal there; not starting"
+  fi
+}
 
 uid="$(id -u)" || die "could not tell which user this runs as"
 if [ "$uid" != 0 ]; then
   say "started as uid $uid, not as root: nothing under $dir changes owner, and the command runs as that user"
+  who="uid $uid"
+  try() {
+    "$@"
+  }
+  check_database
   exec "$@"
 fi
 
@@ -138,24 +188,12 @@ say "entries given u+rw (files) or u+rwx (folders) under $dir: ${#modes}"
 # Last, as 1001:1001 itself: what the server needs before it can save. Whatever the reason this fails (a folder above
 # the world folder that 1001 may not search, a db.sqlite that is a link to a root-owned file elsewhere), a server
 # started now would run without saving: it is not started.
-as_service() {
+who=1001:1001
+try() {
   su-exec 1001:1001 "$@"
 }
-{ as_service test -w "$dir" && as_service test -x "$dir"; } ||
+{ try test -w "$dir" && try test -x "$dir"; } ||
   die "1001:1001 cannot write or search $dir (can it reach it: is every folder above it searchable?); not starting"
-db="$dir/db.sqlite"
-if [ -e "$db" ] || [ -L "$db" ]; then
-  { as_service test -r "$db" && as_service test -w "$db"; } ||
-    die "1001:1001 cannot read and write $db; not starting"
-  # SQLite keeps its journal beside the database it has open, which is beside the file a link leads to when
-  # db.sqlite is one. A database that can be written in a folder that cannot loads, and then no change is saved.
-  db_real=$(readlink -f "$db") || die "$db cannot be resolved; not starting"
-  # (the folder by cutting the name off, not by `dirname` in a command substitution: that would drop a newline a
-  # folder's name ends with, and the check would look at another folder)
-  db_dir=${db_real%/*}
-  [ -n "$db_dir" ] || db_dir=/
-  { as_service test -w "$db_dir" && as_service test -x "$db_dir"; } ||
-    die "1001:1001 cannot write or search $db_dir, the folder of the database ($db): SQLite keeps its journal there; not starting"
-fi
+check_database
 
 exec su-exec 1001:1001 "$@"

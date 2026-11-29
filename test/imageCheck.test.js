@@ -1272,6 +1272,7 @@ test('the names of a run all carry its id', () => {
     image: 'image-check-0123456789ab:check',
     volume: 'image-check-0123456789ab-world',
     freshVolume: 'image-check-0123456789ab-fresh',
+    settingsVolume: 'image-check-0123456789ab-settings',
     containers: {
       sigterm: 'image-check-0123456789ab-sigterm',
       sigint: 'image-check-0123456789ab-sigint',
@@ -1287,6 +1288,9 @@ test('the names of a run all carry its id', () => {
       refused: 'image-check-0123456789ab-refused',
       imagefiles: 'image-check-0123456789ab-imagefiles',
       systemworld: 'image-check-0123456789ab-systemworld',
+      writeenv: 'image-check-0123456789ab-writeenv',
+      dotenv: 'image-check-0123456789ab-dotenv',
+      otheruserdb: 'image-check-0123456789ab-otheruserdb',
     },
   })
 })
@@ -1941,6 +1945,9 @@ test('nonroot: the lines looked for are the ones the entrypoint, its decision an
   assert.equal(ENTRYPOINT_LINES.given, '[entrypoint] entries given to 1001:1001 under ')
   assert.equal(ENTRYPOINT_LINES.modes, '[entrypoint] entries given u+rw (files) or u+rwx (folders) under ')
   assert.equal(ENTRYPOINT_LINES.notRoot, '[entrypoint] started as uid ')
+  assert.ok(entrypoint.includes('die "$who cannot read and write $db; not starting"'))
+  assert.ok(entrypoint.includes('who="uid $uid"'))
+  assert.equal(ENTRYPOINT_LINES.noDatabase, ' cannot read and write ')
   // the refusal, from the real decision (its app root is /app, which this machine does not have: the joined path is
   // what is decided on for build and /usr/local/bin alike)
   const cli = path.join(root, 'scripts/coo-world-folder.mjs')
@@ -2055,11 +2062,29 @@ const NONROOT_RUN = [
   'container inspect --format {{json .State}} systemworld',
   'logs --timestamps systemworld',
   'diff systemworld',
-  // the cleanup: the logs of the two still running, then everything of this run
+  // 11. WORLD in a .env file only (a volume at /settings, DOTENV_FLOW_PATH): the server is PID 1 as 1001:1001
+  'volume create settings',
+  "run --name writeenv --user 0 --entrypoint sh -v settings:/settings RUN:check -c printf 'WORLD=%s\\n' world > /settings/.env",
+  'run -d --name dotenv -v settings:/settings RUN:check',
+  'container inspect --format {{json .State}} dotenv',
+  'exec dotenv ps -o pid,ppid,user,args',
+  'exec dotenv cat /proc/1/status',
+  'exec --user 1001:1001 dotenv readlink /proc/1/exe',
+  'exec dotenv curl -fsS --max-time 5 http://127.0.0.1:3000/status',
+  'exec dotenv ls -ln /app/world',
+  'logs --timestamps dotenv',
+  'exec dotenv find /app/world -xdev ! -user 1001',
+  'exec dotenv find /app/world -xdev ! -group 1001',
+  // 12. another user, on the first volume: its db.sqlite is 1001's
+  'run -d --name otheruserdb --user 2000:2000 -v world:/app/world RUN:check',
+  'container inspect --format {{json .State}} otheruserdb',
+  'logs --timestamps otheruserdb',
+  // the cleanup: the logs of the three still running, then everything of this run
   'logs --timestamps restart',
   'logs --timestamps port',
-  'rm -f legacy sigterm chown sigint breakperms perms restart port otheruser makelink linked refused imagefiles systemworld',
-  'volume rm world fresh',
+  'logs --timestamps dotenv',
+  'rm -f legacy sigterm chown sigint breakperms perms restart port otheruser makelink linked refused imagefiles systemworld writeenv dotenv otheruserdb',
+  'volume rm world fresh settings',
   'image rm RUN:check',
 ]
 
@@ -2086,21 +2111,30 @@ test('nonroot: a run in which everything goes well: the docker commands, in orde
   assert.deepEqual(settingsOf('refused'), { ...ENV, WORLD: 'build' })
   assert.deepEqual(settingsOf('systemworld'), { ...ENV, WORLD: '../usr/local/bin' })
   assert.deepEqual(settingsOf('linked'), { ...ENV, WORLD: 'world/link/public' })
+  // WORLD is in the file only: everything else as the run's own, and where dotenv-flow finds the file
+  const { WORLD: inFileOnly, ...withoutWorld } = ENV
+  assert.equal(inFileOnly, 'world')
+  assert.deepEqual(settingsOf('dotenv'), { ...withoutWorld, DOTENV_FLOW_PATH: '/settings' })
+  assert.deepEqual(settingsOf('otheruserdb'), ENV)
   assert.deepEqual(settingsOf('chown'), {}, 'the throw-away containers need no settings')
   // what was seen
   const started = ['legacy', 'sigterm', 'sigint', 'perms', 'restart', 'port', 'otheruser', 'linked', 'refused']
   const byRole = Object.fromEntries(summary.containers.map(record => [record.role, record]))
-  assert.deepEqual(Object.keys(byRole), [...started, 'systemworld'])
-  assert.equal(byRole.sigterm.tree.serverIsPid1, true)
-  assert.deepEqual(byRole.sigterm.pid1.status.uid, { real: 1001, effective: 1001, saved: 1001, fs: 1001 })
+  assert.deepEqual(Object.keys(byRole), [...started, 'systemworld', 'dotenv', 'otheruserdb'])
+  for (const role of ['sigterm', 'dotenv']) {
+    assert.equal(byRole[role].tree.serverIsPid1, true)
+    assert.deepEqual(byRole[role].pid1.status.uid, { real: 1001, effective: 1001, saved: 1001, fs: 1001 })
+  }
   const counts = role => [byRole[role].entrypoint.given[0].count, byRole[role].entrypoint.modes[0].count]
-  assert.deepEqual(['sigterm', 'sigint', 'perms', 'restart', 'port'].map(counts), [
+  assert.deepEqual(['sigterm', 'sigint', 'perms', 'restart', 'port', 'dotenv'].map(counts), [
     [23, 0],
     [1, 0],
     [1, 2],
     [0, 0],
     [1, 0],
+    [1, 0],
   ])
+  assert.deepEqual(byRole.dotenv.ownership, { user: { code: 0, listed: '' }, group: { code: 0, listed: '' } })
   assert.deepEqual(byRole.perms.writable, { '/app/world/db.sqlite': 0, '/app/world/assets': 0 })
   assert.deepEqual(byRole.restart.ownership, { user: { code: 0, listed: '' }, group: { code: 0, listed: '' } })
   assert.deepEqual(
@@ -2111,7 +2145,9 @@ test('nonroot: a run in which everything goes well: the docker commands, in orde
       [true, 'SIGTERM'],
     ]
   )
-  for (const role of ['otheruser', 'linked', 'refused', 'systemworld']) assert.equal(byRole[role].exit.exitCode, 1)
+  for (const role of ['otheruser', 'linked', 'refused', 'systemworld', 'otheruserdb']) {
+    assert.equal(byRole[role].exit.exitCode, 1)
+  }
   for (const role of ['linked', 'refused', 'systemworld']) assert.equal(byRole[role].diff, '')
   assert.deepEqual(
     summary.throwaway.map(entry => [entry.role, entry.code]),
@@ -2120,11 +2156,12 @@ test('nonroot: a run in which everything goes well: the docker commands, in orde
       ['breakperms', 0],
       ['makelink', 0],
       ['imagefiles', 0],
+      ['writeenv', 0],
     ]
   )
   assert.deepEqual(summary.image.config.entrypoint, ['/usr/local/bin/coo-entrypoint.sh'])
   assert.deepEqual(summary.image.config.cmd, ['node', 'build/index.js'])
-  assert.deepEqual(Object.keys(logs), [...started, 'systemworld'])
+  assert.deepEqual(Object.keys(logs), [...started, 'systemworld', 'dotenv', 'otheruserdb'])
   // every argument of the cleanup that names something is a name of this run
   for (const args of commands.slice(-3)) {
     for (const arg of args.filter(arg => !['rm', '-f', 'volume', 'image'].includes(arg))) {
@@ -2171,6 +2208,11 @@ test('nonroot: PID 1 as root, or not the server, fails the run', async () => {
     'sigterm: PID 1 is not `node build/index.js`: it is `npm run start`',
     "sigterm: PID 1's uid is 0 0 0 0 (real, effective, saved, file system), not 1001 in all four",
     "sigterm: PID 1's gid is 0 0 0 0 (real, effective, saved, file system), not 1001 in all four",
+    // the container whose WORLD is in a .env file only is looked at the same way: an entrypoint that did not read
+    // the file would have run the server as root there
+    'dotenv: PID 1 is not `node build/index.js`: it is `npm run start`',
+    "dotenv: PID 1's uid is 0 0 0 0 (real, effective, saved, file system), not 1001 in all four",
+    "dotenv: PID 1's gid is 0 0 0 0 (real, effective, saved, file system), not 1001 in all four",
   ])
 })
 
@@ -2250,8 +2292,8 @@ test('nonroot: the container started as another user has to fail in the serverâ€
   assert.deepEqual(healthy.summary.failures, [
     `otheruser: ${NAMES.containers.otheruser} became healthy; expected it to end by itself with exit code 1`,
   ])
-  // the run went on to the refused WORLDs, and the healthy one is removed with the rest
-  assert.equal(healthy.summary.containers.at(-1).role, 'systemworld')
+  // the run went on to its last container, and the healthy one is removed with the rest
+  assert.equal(healthy.summary.containers.at(-1).role, 'otheruserdb')
   assert.ok(healthy.commands.at(-3).includes(NAMES.containers.otheruser))
 
   const otherReason = await simulate(
@@ -2273,6 +2315,64 @@ test('nonroot: the container started as another user has to fail in the serverâ€
     { model: 'nonroot' }
   )
   assert.deepEqual(zero.summary.failures, ['otheruser: exit code 0, expected 1'])
+})
+
+test('nonroot: WORLD in a .env file only: the entrypoint has to have read it, and the server must not be root', async () => {
+  // what an entrypoint that looks at its environment only leaves behind: the server run at once, as root, with
+  // none of the entrypoint's lines in the log
+  const asRoot = await simulate(
+    args => {
+      if (roleIn(args) !== 'dotenv') return undefined
+      if (args[0] === 'exec' && args.includes('cat')) return { stdout: SIMULATED_STATUS }
+      if (args[0] === 'logs') return { stdout: 'server listening on port 3000' }
+      return undefined
+    },
+    { model: 'nonroot' }
+  )
+  assert.deepEqual(asRoot.summary.failures, [
+    "dotenv: PID 1's uid is 0 0 0 0 (real, effective, saved, file system), not 1001 in all four",
+    "dotenv: PID 1's gid is 0 0 0 0 (real, effective, saved, file system), not 1001 in all four",
+    'dotenv: no `[entrypoint] entries given to 1001:1001 under â€¦` line(s) in the log, expected one (the entrypoint prints it on every start as root)',
+    'dotenv: no `[entrypoint] entries given u+rw (files) or u+rwx (folders) under â€¦` line(s) in the log, expected one (the entrypoint prints it on every start as root)',
+  ])
+  // the file could not be written: the run stops there, and what it made is removed
+  const unwritten = await simulate(
+    args =>
+      args[0] === 'run' && roleIn(args.slice(0, 4)) === 'writeenv' ? { code: 1, stderr: 'sh: read-only' } : undefined,
+    { model: 'nonroot' }
+  )
+  assert.equal(unwritten.summary.failures.length, 1)
+  assert.match(unwritten.summary.failures[0], /writing \/settings\/\.env exited 1: sh: read-only/)
+  assert.ok(!unwritten.commands.some(args => args[0] === 'run' && args.includes(NAMES.containers.dotenv)))
+  assert.ok(
+    unwritten.commands.at(-2).includes(NAMES.volume) && unwritten.commands.at(-2).includes(NAMES.settingsVolume)
+  )
+})
+
+test('nonroot: another user on a volume whose database it cannot write has to be stopped by the entrypoint', async () => {
+  // the server started all the same (what the entrypoint did before it checked the database as that user)
+  const started = await simulate(
+    args => (args[0] === 'container' && roleIn(args) === 'otheruserdb' ? { stdout: runningHealthy } : undefined),
+    { model: 'nonroot' }
+  )
+  assert.deepEqual(started.summary.failures, [
+    `otheruserdb: ${NAMES.containers.otheruserdb} became healthy; expected it to end by itself with exit code 1`,
+  ])
+  // it ended with 1, but in the server's start-up and not by the entrypoint's check
+  const later = await simulate(
+    args => {
+      if (roleIn(args) !== 'otheruserdb' || args[0] !== 'logs') return undefined
+      return {
+        stdout:
+          `${ENTRYPOINT_LINES.notRoot}2000, not as root: nothing under /app/world changes owner, and the command runs as that user\n` +
+          `${STARTUP_FAILED}Error: EACCES: permission denied, open '/app/world/storage.json'`,
+      }
+    },
+    { model: 'nonroot' }
+  )
+  assert.deepEqual(later.summary.failures, [
+    'otheruserdb: the log has no line with `[entrypoint] uid 2000 cannot read and write /app/world/db.sqlite`',
+  ])
 })
 
 test('nonroot: a refused WORLD has to end with 1 and change nothing under what it names', async () => {
@@ -2401,6 +2501,10 @@ test('nonroot: what a signal does to its new commands', async () => {
       'run -d', // refused
       'run --name', // imagefiles
       'run -d', // systemworld
+      'volume create',
+      'run --name', // writeenv
+      'run -d', // dotenv
+      'run -d', // otheruserdb
     ]
   )
   assert.equal(commandKind(['diff', 'x']), 'wait')
@@ -2624,7 +2728,10 @@ test('--dry-run --model=nonroot prints the commands of that run and starts no do
     assert.ok(commands.some(line => / -e WORLD=world\/link\/public /.test(line)))
     assert.ok(commands.some(line => /test -w \/app\/world\/db\.sqlite$/.test(line)))
     assert.ok(commands.some(line => / --user 2000:2000 /.test(line)))
-    assert.match(commands.at(-2), /^docker volume rm image-check-[0-9a-f]{12}-world image-check-[0-9a-f]{12}-fresh$/)
+    assert.match(
+      commands.at(-2),
+      /^docker volume rm image-check-[0-9a-f]{12}-world image-check-[0-9a-f]{12}-fresh image-check-[0-9a-f]{12}-settings$/
+    )
     assert.ok(!commands.some(line => / (-p|--publish)[ =]/.test(line)))
   } finally {
     fs.rmSync(bin, { recursive: true, force: true })
@@ -2663,6 +2770,8 @@ test('the script against a fake docker, --model=nonroot: it passes, with a log f
         'linked.log',
         'refused.log',
         'systemworld.log',
+        'dotenv.log',
+        'otheruserdb.log',
       ]
     )
     assert.match(fs.readFileSync(path.join(logs, 'otheruser.log'), 'utf8'), /EACCES/)
@@ -2896,9 +3005,10 @@ test('image.yml: read-only, pinned to the commits ci.yml uses, no Docker action,
     // the image's entrypoint, and the decision on the world folder it runs (its library is in scripts/lib/)
     'scripts/coo-entrypoint.sh',
     'scripts/coo-world-folder.mjs',
-    'src/server/**',
-    // bundled into the server (build/index.js): the final save is in src/core/systems/ServerNetwork.js
-    'src/core/**',
+    // all of it: the server (build/index.js) and the client (build/public) are bundled from it, the final save
+    // is in src/server/network/persistence.js, and the image holds src/ itself (the server copies the built-in
+    // assets and collections from src/world when it starts, as 1001:1001)
+    'src/**',
     '.github/workflows/image.yml',
   ]
   assert.deepEqual(paths, [...wanted, ...wanted])

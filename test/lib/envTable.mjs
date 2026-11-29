@@ -133,6 +133,13 @@ export const ENV_TABLE = {
   PATH: { class: 'platform', why: "the system's; passed on by scripts/prod-smoke.mjs to the server it starts" },
   HOME: { class: 'platform', why: "the system's; passed on by scripts/prod-smoke.mjs to the server it starts" },
   TMPDIR: { class: 'platform', why: "the system's; passed on by scripts/prod-smoke.mjs to the server it starts" },
+  // (not read by this repository's code: scripts/coo-world-folder.mjs, the image entrypoint's helper, sets it in its
+  // own process before it loads dotenv-flow, which reads it. The server's own loading of the .env files is not
+  // silenced by that.)
+  DOTENV_FLOW_SILENT: {
+    class: 'platform',
+    why: "dotenv-flow's own switch; scripts/coo-world-folder.mjs sets it for itself, so that only the server warns about .env files",
+  },
 }
 
 // the entry of a name: its own, or that of the `STEM_*` entry it falls under

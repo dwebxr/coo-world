@@ -1,7 +1,7 @@
 // Which folder the image's entrypoint (scripts/coo-entrypoint.sh) may give to the service user, 1001:1001, for a
 // WORLD: the decision, made on the folder as the file system resolves it. Run through scripts/coo-world-folder.mjs
 // (/app/scripts/coo-world-folder.mjs in the image), as root, before anything is created, given away or chmodded.
-// Node's own modules only: the image runs it with its node and no install.
+// Node's own modules only (the command that runs it, scripts/coo-world-folder.mjs, is what reads the settings).
 //
 // 1. WORLD is joined to the app root as the server joins it (path.join('/app/', WORLD): src/server/index.js).
 // 2. That path is resolved: its deepest part that exists is put through realpath, and the part that does not exist
@@ -148,4 +148,15 @@ export function resolveWorldFolder({ world, appRoot = APP_ROOT, fs = nodeFs }) {
   // a belt: what was resolved resolves to itself
   if (fs.realpathSync(real) !== real) return refuse(folder, `${real} does not resolve to itself`)
   return { ok: true, folder, joined }
+}
+
+/**
+ * Which database the server opens with these settings, as getDB in src/server/db.js decides it: 'postgres' when
+ * DB_URI begins `postgres://` or `postgresql://`, 'sqlite' (db.sqlite in the world folder) for anything else, an
+ * unset DB_URI included. test/worldFolder.test.js holds the two to each other.
+ */
+export function databaseKind(env) {
+  const uri = env?.DB_URI
+  const postgres = typeof uri === 'string' && (uri.startsWith('postgres://') || uri.startsWith('postgresql://'))
+  return postgres ? 'postgres' : 'sqlite'
 }

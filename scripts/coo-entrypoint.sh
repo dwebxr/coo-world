@@ -7,15 +7,16 @@
 # service user, 1001:1001 (`nodeuser` in the image), and then replaces itself with the command, run as that user
 # through su-exec. So the server process has no root rights, and the only part of /app it can write is the world
 # folder. This script itself starts as root and gives root up at its `exec`; a `docker exec` and the image's health
-# check still run as root.
+# check still run as root. Started as root, it runs the command as 1001:1001 on every path that runs it at all:
+# with no WORLD too. (A root shell in the image is `--entrypoint sh`, which does not come through here.)
 #
-#   the settings            WORLD and DB_URI are read as the server will read them: from the environment, and then
-#                            from the .env files of the working directory (a mounted /app/.env), by
-#                            /app/scripts/coo-world-folder.mjs, which says how and where that differs. The image
-#                            itself holds no .env file.
-#   WORLD empty or unset     there and in the .env files alike: the command is run at once, as whoever started the
-#                            container, and nothing is looked at: the server says `[envs] WORLD not set` itself and
-#                            exits 1. No default is made up.
+#   the settings            WORLD and DB_URI are read as the server will read them, by
+#                            /app/scripts/coo-world-folder.mjs (which says how): from the environment, and then from
+#                            the .env files dotenv-flow finds (a mounted /app/.env), as the user the command will run
+#                            as and with the command's own arguments. The image itself holds no .env file.
+#   WORLD empty or unset     there and in the .env files alike: nothing is looked at or given, and the command is
+#                            run at once (as 1001:1001 when this was started as root): the server says
+#                            `[envs] WORLD not set` itself and exits 1. No default is made up.
 #   the world folder         decided by /app/scripts/coo-world-folder.mjs (scripts/lib/worldFolder.mjs says how):
 #                            WORLD joined to /app/ as the server joins it, then RESOLVED (links followed, as `mkdir`
 #                            and `find` would follow them). The resolved folder is what is created, given away and
@@ -35,7 +36,8 @@
 #                            - one line each says how many entries that were (0 included);
 #                            - as 1001:1001 itself, the folder has to be writable and searchable, and db.sqlite, if it
 #                              is there, readable and writable, in a folder that is writable and searchable (not
-#                              looked at when DB_URI names a PostgreSQL database: the server does not open it then).
+#                              tried when DB_URI names a PostgreSQL database: the server does not open it then; the
+#                              walk above has still given that file to 1001 like any other entry).
 #                            If any of that fails the script exits 1, naming the folder or the file: the command is
 #                            never run as root, nor started where it could not save. Then `exec su-exec 1001:1001` it.
 #   started as another user  (`docker run --user`, a platform that sets a uid) nothing can be given away or repaired.
@@ -82,35 +84,69 @@ die() {
 
 [ "$#" -gt 0 ] || die "no command to run"
 
-# The folder, or why there is none (coo-world-folder.mjs: 1 refused, 2 the decision failed, 3 no WORLD). The trailing
-# dot keeps a line break at the end of the name through `$(...)`, which drops trailing line breaks.
+# Who the command will run as. `try` runs a command as that user, and $who names them in the messages.
+uid="$(id -u)" || die "could not tell which user this runs as"
+if [ "$uid" = 0 ]; then
+  who=1001:1001
+  try() {
+    su-exec 1001:1001 "$@"
+  }
+else
+  who="uid $uid"
+  try() {
+    "$@"
+  }
+fi
+
+# The server's WORLD, read as that user and with the command's arguments (coo-world-folder.mjs --world: exit 3 when
+# there is none). The trailing dot keeps a line break at the end of the value through `$(...)`, which drops trailing
+# line breaks.
+effective_world() {
+  try node /app/scripts/coo-world-folder.mjs --world -- "$@" && printf .
+}
+status=0
+world="$(effective_world "$@")" || status=$?
+case "$status" in
+  0) ;;
+  3)
+    # no WORLD: nothing to give, and the server will say so itself. Not as root all the same
+    if [ "$uid" = 0 ]; then
+      exec su-exec 1001:1001 "$@"
+    fi
+    exec "$@"
+    ;;
+  *) die "not starting: the server's WORLD could not be read (exit code $status of the reading; why: above)" ;;
+esac
+world="${world%.}"
+
+# The folder for that WORLD, or exit 1 with the reason (coo-world-folder.mjs --folder, as this script's own user:
+# root sees every folder on the way). The dot as above.
 world_folder() {
-  node /app/scripts/coo-world-folder.mjs && printf .
+  WORLD="$world" node /app/scripts/coo-world-folder.mjs --folder && printf .
 }
 status=0
 dir="$(world_folder)" || status=$?
 case "$status" in
   0) ;;
-  3) exec "$@" ;;
   1) die "not starting: WORLD names no folder that may be given to 1001:1001 (why: above)" ;;
   *) die "not starting: the world folder could not be worked out (exit code $status of the decision; why: above)" ;;
 esac
 dir="${dir%.}"
 [ -n "$dir" ] || die "not starting: no world folder was worked out from WORLD"
 
-# What the server needs of db.sqlite before it can save, tried as the user the command will run as: `try` runs a
-# command as that user, and $who names them. A database that cannot be written, or one in a folder that cannot,
-# loads all the same, and then no change is saved: the server is not started on one. Not looked at when the server
-# would open PostgreSQL instead (the same decision as its own, on the same settings).
+# What the server needs of db.sqlite before it can save, tried as the user the command will run as. A database that
+# cannot be written, or one in a folder that cannot, loads all the same, and then no change is saved: the server is
+# not started on one. Not tried when the server would open PostgreSQL instead (its own decision, on the settings as
+# that user reads them: coo-world-folder.mjs --database). Its arguments are the command's.
 check_database() {
   db="$dir/db.sqlite"
   if [ -e "$db" ] || [ -L "$db" ]; then
-    kind="$(node /app/scripts/coo-world-folder.mjs --database)" ||
+    kind="$(try node /app/scripts/coo-world-folder.mjs --database -- "$@")" ||
       die "could not tell which database the server would open; not starting"
     case "$kind" in
       sqlite) ;;
       postgres)
-        say "DB_URI names a PostgreSQL database: $db is not looked at (the server does not open it)"
+        say "DB_URI names a PostgreSQL database: whether $who can read and write $db is not checked (the server does not open it)"
         return 0
         ;;
       *) die "could not tell which database the server would open (got: $kind); not starting" ;;
@@ -129,14 +165,9 @@ check_database() {
   fi
 }
 
-uid="$(id -u)" || die "could not tell which user this runs as"
 if [ "$uid" != 0 ]; then
   say "started as uid $uid, not as root: nothing under $dir changes owner, and the command runs as that user"
-  who="uid $uid"
-  try() {
-    "$@"
-  }
-  check_database
+  check_database "$@"
   exec "$@"
 fi
 
@@ -188,12 +219,8 @@ say "entries given u+rw (files) or u+rwx (folders) under $dir: ${#modes}"
 # Last, as 1001:1001 itself: what the server needs before it can save. Whatever the reason this fails (a folder above
 # the world folder that 1001 may not search, a db.sqlite that is a link to a root-owned file elsewhere), a server
 # started now would run without saving: it is not started.
-who=1001:1001
-try() {
-  su-exec 1001:1001 "$@"
-}
 { try test -w "$dir" && try test -x "$dir"; } ||
   die "1001:1001 cannot write or search $dir (can it reach it: is every folder above it searchable?); not starting"
-check_database
+check_database "$@"
 
 exec su-exec 1001:1001 "$@"

@@ -243,66 +243,97 @@ test('world folder: what cannot be looked at, and the belt, through a stand-in f
   )
 })
 
-test('world folder: the CLI prints the folder, or the reason with exit 1', posixOnly, () => {
+test('world folder: the CLI answers --folder, --world and --database', posixOnly, () => {
   const cli = path.join(root, 'scripts/coo-world-folder.mjs')
-  // (an empty working directory of its own: the CLI reads the .env files there, as the server does)
+  // (an empty working directory of its own: --world and --database read the .env files there, as the server does)
   const cwd = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'coo-world-cli-')))
   try {
-    const call = (env, args = []) =>
-      spawnSync(process.execPath, [cli, ...args], { encoding: 'utf8', cwd, env: { PATH: process.env.PATH, ...env } })
-    const run = world => call({ WORLD: world })
-    // (the app root is /app, which this machine does not have: textual from there)
-    const taken = run('world')
-    assert.equal(taken.status, 0, taken.stderr)
-    assert.equal(taken.stdout, '/app/world', 'nothing after the folder, no line break')
-    assert.equal(taken.stderr, '', 'dotenv-flow says nothing here about the .env files that are not there')
-    assert.equal(run('a\n').stdout, '/app/a\n', 'a name that ends in a line break keeps it')
-    const refused = run('build')
-    assert.equal(refused.status, 1)
-    assert.equal(refused.stdout, '')
-    assert.equal(
-      refused.stderr,
-      '[entrypoint] refused: WORLD="build" resolves to /app/build: that is the image\'s own code (at or under /app/build)\n'
-    )
-    assert.match(run('../usr/local/bin').stderr, /^\[entrypoint\] refused: WORLD="\.\.\/usr\/local\/bin" resolves to /)
-    // no WORLD, or an empty one: exit 3 and not a word (the entrypoint then runs the command at once)
-    for (const env of [{}, { WORLD: '' }]) {
-      const none = call(env)
-      assert.deepEqual([none.status, none.stdout, none.stderr], [3, '', ''])
+    const call = (args, env = {}) => {
+      const out = spawnSync(process.execPath, [cli, ...args], {
+        encoding: 'utf8',
+        cwd,
+        env: { PATH: process.env.PATH, ...env },
+      })
+      return [out.status, out.stdout, out.stderr]
     }
+    const refusedBuild =
+      '[entrypoint] refused: WORLD="build" resolves to /app/build: that is the image\'s own code (at or under /app/build)\n'
+
+    // --folder: the decision, on the WORLD of the environment and nothing else
+    // (the app root is /app, which this machine does not have: textual from there)
+    assert.deepEqual(call(['--folder'], { WORLD: 'world' }), [0, '/app/world', ''], 'no line break after the folder')
+    assert.deepEqual(call(['--folder'], { WORLD: 'a\n' }), [0, '/app/a\n', ''], 'a name that ends in one keeps it')
+    assert.deepEqual(call(['--folder'], { WORLD: 'build' }), [1, '', refusedBuild])
+    assert.match(
+      call(['--folder'], { WORLD: '../usr/local/bin' })[2],
+      /^\[entrypoint\] refused: WORLD="\.\.\/usr\/local\/bin" resolves to /
+    )
+    for (const env of [{}, { WORLD: '' }]) {
+      assert.deepEqual(call(['--folder'], env), [1, '', '[entrypoint] refused: WORLD="" names no folder\n'])
+    }
+
+    // --world, with no .env file anywhere: the environment's, or exit 3 and not a word
+    assert.deepEqual(call(['--world'], { WORLD: 'world' }), [0, 'world', ''], 'dotenv-flow is silent here')
+    assert.deepEqual(call(['--world'], { WORLD: 'a\n' }), [0, 'a\n', ''])
+    assert.deepEqual(call(['--world', '--', 'node', 'build/index.js'], { WORLD: 'build' }), [0, 'build', ''])
+    for (const env of [{}, { WORLD: '' }]) assert.deepEqual(call(['--world'], env), [3, '', ''])
 
     // the .env files of the working directory, as the server reads them (src/server/bootstrap.js): a WORLD and a
     // DB_URI that only a file holds count; the environment wins, an empty value too
     fs.writeFileSync(path.join(cwd, '.env'), 'WORLD=from-file\nDB_URI=postgres://db.internal/world\n')
-    assert.deepEqual([call({}).status, call({}).stdout], [0, '/app/from-file'])
-    assert.equal(call({ WORLD: 'from-env' }).stdout, '/app/from-env')
-    assert.equal(call({ WORLD: '' }).status, 3)
-    assert.equal(call({ WORLD: 'world' }).stderr, '')
-    // ... and the files dotenv-flow adds for NODE_ENV (the image sets production), in its order
+    assert.deepEqual(call(['--world']), [0, 'from-file', ''])
+    assert.deepEqual(call(['--world'], { WORLD: 'from-env' }), [0, 'from-env', ''])
+    assert.deepEqual(call(['--world'], { WORLD: '' }), [3, '', ''])
+    // (--folder does not read them: the entrypoint hands it what --world answered)
+    assert.deepEqual(call(['--folder']), [1, '', '[entrypoint] refused: WORLD="" names no folder\n'])
+    // ... the files dotenv-flow adds for NODE_ENV (the image sets production), in its order
     fs.writeFileSync(path.join(cwd, '.env.production'), 'WORLD=from-production\n')
-    assert.equal(call({ NODE_ENV: 'production' }).stdout, '/app/from-production')
-    assert.equal(call({ NODE_ENV: 'development' }).stdout, '/app/from-file')
-    // ... and from the folder DOTENV_FLOW_PATH names instead
+    assert.deepEqual(call(['--world'], { NODE_ENV: 'production' }), [0, 'from-production', ''])
+    assert.deepEqual(call(['--world'], { NODE_ENV: 'development' }), [0, 'from-file', ''])
+    // ... the folder DOTENV_FLOW_PATH names instead, and the one an option of the command names (dotenv-flow reads
+    // the process's arguments: the command's words after `--` are this process's words too), in either spelling
     const elsewhere = path.join(cwd, 'settings')
     fs.mkdirSync(elsewhere)
     fs.writeFileSync(path.join(elsewhere, '.env'), 'WORLD=from-elsewhere\n')
-    assert.equal(call({ DOTENV_FLOW_PATH: elsewhere }).stdout, '/app/from-elsewhere')
+    assert.deepEqual(call(['--world'], { DOTENV_FLOW_PATH: elsewhere }), [0, 'from-elsewhere', ''])
+    const server = ['node', 'build/index.js']
+    assert.deepEqual(call(['--world', '--', ...server, `--dotenv-flow-path=${elsewhere}`]), [0, 'from-elsewhere', ''])
+    assert.deepEqual(call(['--world', '--', ...server, '--dotenv-flow-path', elsewhere]), [0, 'from-elsewhere', ''])
+    assert.deepEqual(call(['--world', '--', ...server, '--node-env=production']), [0, 'from-production', ''])
+    // ... and with dotenv-flow's debug lines turned on, by the variable or by the command: stdout is the answer and
+    // nothing else, the lines are on stderr
+    for (const [args, env] of [
+      [['--world'], { DOTENV_FLOW_DEBUG: 'true' }],
+      [['--world', '--', ...server, '--dotenv-flow-debug=true'], {}],
+    ]) {
+      const [status, stdout, stderr] = call(args, env)
+      assert.deepEqual([status, stdout], [0, 'from-file'])
+      assert.match(stderr, /\[dotenv-flow@[^\]]+\]/)
+    }
+    const [debugStatus, debugOut, debugErr] = call(['--database'], { DOTENV_FLOW_DEBUG: 'true' })
+    assert.deepEqual([debugStatus, debugOut], [0, 'postgres\n'])
+    assert.match(debugErr, /\[dotenv-flow@[^\]]+\]/)
 
     // --database: what the server would open
-    const database = env => {
-      const out = call(env, ['--database'])
-      return [out.status, out.stdout, out.stderr]
-    }
-    assert.deepEqual(database({}), [0, 'postgres\n', ''], 'DB_URI from the .env file')
-    assert.deepEqual(database({ DB_URI: '' }), [0, 'sqlite\n', ''], 'an empty one in the environment wins')
-    assert.deepEqual(database({ DB_URI: 'postgresql://h/d' }), [0, 'postgres\n', ''])
-    assert.deepEqual(database({ DOTENV_FLOW_PATH: elsewhere }), [0, 'sqlite\n', ''])
-    // anything else on the command line is an error, and nothing is decided
-    for (const args of [['--world'], ['--database', 'x'], ['']]) {
-      const wrong = call({ WORLD: 'world' }, args)
-      assert.equal(wrong.status, 2, JSON.stringify(args))
-      assert.equal(wrong.stdout, '')
-      assert.match(wrong.stderr, /^\[entrypoint\] coo-world-folder\.mjs takes no argument, or --database; got /)
+    assert.deepEqual(call(['--database']), [0, 'postgres\n', ''], 'DB_URI from the .env file')
+    assert.deepEqual(call(['--database'], { DB_URI: '' }), [0, 'sqlite\n', ''], 'an empty one in the environment wins')
+    assert.deepEqual(call(['--database'], { DB_URI: 'postgresql://h/d' }), [0, 'postgres\n', ''])
+    assert.deepEqual(call(['--database'], { DOTENV_FLOW_PATH: elsewhere }), [0, 'sqlite\n', ''])
+    assert.deepEqual(call(['--database', '--', ...server, `--dotenv-flow-path=${elsewhere}`]), [0, 'sqlite\n', ''])
+
+    // anything else on the command line is an error, and nothing is answered
+    for (const args of [
+      [],
+      ['--word'],
+      [''],
+      ['--world', 'node'],
+      ['--database', 'x'],
+      ['--folder', '--'],
+      ['--', '--world'],
+    ]) {
+      const [status, stdout, stderr] = call(args, { WORLD: 'world' })
+      assert.deepEqual([status, stdout], [2, ''], JSON.stringify(args))
+      assert.match(stderr, /^\[entrypoint\] coo-world-folder\.mjs takes --world or --database /)
     }
   } finally {
     fs.rmSync(cwd, { recursive: true, force: true })

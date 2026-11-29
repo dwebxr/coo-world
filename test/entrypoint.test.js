@@ -2,7 +2,8 @@
 // real `node` running the real scripts/coo-world-folder.mjs (the decision on the world folder), the real `mkdir`,
 // `printf`, `chmod` and `find` traversal. What a test that is not root cannot do is stood in for
 // (test/lib/entrypointStub.mjs): `id -u` says what the test wants (0 for the root branch); the command is only
-// recorded, and so is `su-exec` but for its `test` checks, which run as the test user; `chown -h 1001:1001` is
+// recorded, and so is `su-exec` but for its `test` checks and its `node` questions (the settings, read as the
+// server's user), which run as the test user; `chown -h 1001:1001` is
 // recorded and done as `chgrp -h` to the test's own group; and `find` is the real find with 1001 meaning the test's
 // own uid and gid. So "not 1001:1001's" is here "in another group of the test user", and the uid side of the test is
 // never "not theirs". `node` is the real node, with the image's path /app/scripts/coo-world-folder.mjs mapped to this
@@ -159,6 +160,21 @@ function makeWorld(base, { own, other }) {
 }
 
 const names = (calls, stand) => calls.filter(call => call[0] === stand).map(call => call.slice(1))
+// Started as root, the entrypoint reads the server's settings as 1001:1001: `su-exec 1001:1001 node
+// /app/scripts/coo-world-folder.mjs --world|--database -- <the command>`. `asked` is those questions, in order;
+// `suExec` is everything else it ran through su-exec (its `test` checks, and the command).
+const HELPER = '/app/scripts/coo-world-folder.mjs'
+const isQuestion = args => args[0] === '1001:1001' && args[1] === 'node'
+const suExec = calls => names(calls, 'su-exec').filter(args => !isQuestion(args))
+const asked = calls =>
+  names(calls, 'su-exec')
+    .filter(isQuestion)
+    .map(args => args.slice(2))
+const ID = ['id', '-u']
+const worldAsked = (command = COMMAND) => ['su-exec', '1001:1001', 'node', HELPER, '--world', '--', ...command]
+const databaseAsked = (command = COMMAND) => [HELPER, '--database', '--', ...command]
+// what is asked, and nothing more, before a WORLD is refused: who this runs as and, as root, the WORLD as 1001:1001
+const beforeRefusal = uid => (uid === 0 ? [ID, worldAsked()] : [ID])
 // the two lines the root branch prints, and the checks it makes as 1001:1001 before it runs the command
 const lines = (dir, given, modes) =>
   `[entrypoint] entries given to 1001:1001 under ${dir}: ${given}\n` +
@@ -179,8 +195,8 @@ const checks = (dir, db = null, dbDir = dir) => [
 const modeOf = file => fs.statSync(file).mode & 0o7777
 const notRoot = (uid, dir) =>
   `[entrypoint] started as uid ${uid}, not as root: nothing under ${dir} changes owner, and the command runs as that user\n`
-const postgresLine = dir =>
-  `[entrypoint] DB_URI names a PostgreSQL database: ${dir}/db.sqlite is not looked at (the server does not open it)\n`
+const postgresLine = (dir, who = '1001:1001') =>
+  `[entrypoint] DB_URI names a PostgreSQL database: whether ${who} can read and write ${dir}/db.sqlite is not checked (the server does not open it)\n`
 // a sandbox whose temp folder is not under a system tree (where every world would be refused), or a reason
 function usableBox() {
   const box = sandbox()
@@ -203,18 +219,24 @@ test('the entrypoint: POSIX sh syntax, with sh and dash', t => {
 })
 
 for (const shell of SHELLS) {
-  test(`the entrypoint (${shell}): an empty or missing WORLD runs the command at once, untouched`, t => {
+  test(`the entrypoint (${shell}): an empty or missing WORLD runs the command at once, and never as root`, t => {
     const reason = skipReason() ?? (available(shell) ? null : `${shell} is not installed`)
     if (reason) return skipOrFail(t, reason)
     const box = sandbox()
     try {
       for (const world of [undefined, '']) {
+        // started as root: nothing is made, given or checked, and the command goes through su-exec all the same
         const out = box.run(shell, { world })
         assert.equal(out.status, 0, out.stderr)
-        // nothing is asked or changed: the command itself is what runs, with its arguments as they were
-        assert.deepEqual(out.calls, [COMMAND])
+        assert.deepEqual(out.calls, [ID, worldAsked(), ['su-exec', '1001:1001', ...COMMAND]])
         assert.equal(out.stdout, '')
         assert.equal(out.stderr, '')
+        // started as another user: the command itself, with its arguments as they were
+        const asOther = box.run(shell, { world, uid: 2000 })
+        assert.equal(asOther.status, 0, asOther.stderr)
+        assert.deepEqual(asOther.calls, [ID, COMMAND])
+        assert.equal(asOther.stdout, '')
+        assert.equal(asOther.stderr, '')
       }
       const none = box.run(shell, { world: 'world', args: [] })
       assert.equal(none.status, 1)
@@ -272,8 +294,8 @@ for (const shell of SHELLS) {
             out.stderr,
             /\n\[entrypoint\] not starting: WORLD names no folder that may be given to 1001:1001 \(why: above\)\n$/
           )
-          // refused before anything is asked, made or run
-          assert.deepEqual(out.calls, [], world)
+          // refused before anything is made, given or run
+          assert.deepEqual(out.calls, beforeRefusal(uid), world)
           assert.equal(out.stdout, '')
         }
       }
@@ -366,7 +388,7 @@ for (const shell of SHELLS) {
       assert.equal(groupOf(path.dirname(world.secret)), ids.other)
 
       // then, as 1001:1001: the folder and db.sqlite; then the command, with its arguments as they were
-      assert.deepEqual(names(out.calls, 'su-exec'), [...checks(world.world, world.db), ['1001:1001', ...COMMAND]])
+      assert.deepEqual(suExec(out.calls), [...checks(world.world, world.db), ['1001:1001', ...COMMAND]])
       assert.equal(names(out.calls, 'coo-test-command').length, 0, 'nothing runs it before su-exec')
       assert.deepEqual(out.calls[0], ['id', '-u'])
 
@@ -412,10 +434,7 @@ for (const shell of SHELLS) {
       assert.equal(out.stdout, lines(data, 2, 0))
       assert.deepEqual(names(out.calls, 'chown'), [['-h', '1001:1001', data, path.join(data, 'db.sqlite')]])
       assert.equal(groupOf(data), ids.own)
-      assert.deepEqual(names(out.calls, 'su-exec'), [
-        ...checks(data, path.join(data, 'db.sqlite')),
-        ['1001:1001', ...COMMAND],
-      ])
+      assert.deepEqual(suExec(out.calls), [...checks(data, path.join(data, 'db.sqlite')), ['1001:1001', ...COMMAND]])
       // and a world that does not exist yet below such a link is made in the data folder
       const nested = box.run(shell, { world: worldFor(path.join(link, 'new', 'world')) })
       assert.equal(nested.status, 0, nested.stderr)
@@ -445,7 +464,7 @@ for (const shell of SHELLS) {
         out.stderr.endsWith(`[entrypoint] 1001:1001 cannot read and write ${world}/db.sqlite; not starting\n`),
         out.stderr
       )
-      assert.deepEqual(names(out.calls, 'su-exec'), checks(world, path.join(world, 'db.sqlite')).slice(0, 4))
+      assert.deepEqual(suExec(out.calls), checks(world, path.join(world, 'db.sqlite')).slice(0, 4))
       assert.equal(modeOf(elsewhere), 0o400)
       // db.sqlite is a link to a file that can be written, in a folder that cannot: SQLite could not keep its
       // journal beside it, so the database would load and nothing would be saved
@@ -465,7 +484,7 @@ for (const shell of SHELLS) {
           kept.stderr
         )
         assert.deepEqual(
-          names(kept.calls, 'su-exec'),
+          suExec(kept.calls),
           checks(world, path.join(world, 'db.sqlite'), locked).slice(0, 5),
           'it stopped at the folder: the server was not started'
         )
@@ -515,8 +534,9 @@ for (const shell of SHELLS) {
       assert.equal(out.stderr, '')
       assert.match(out.stdout, new RegExp(`^\\[entrypoint\\] entries given to 1001:1001 under ${world}: \\d+\\n`))
       assert.ok(fs.statSync(world).isDirectory())
-      assert.deepEqual(names(out.calls, 'su-exec'), [...checks(world), ['1001:1001', ...COMMAND]])
+      assert.deepEqual(suExec(out.calls), [...checks(world), ['1001:1001', ...COMMAND]])
       assert.deepEqual(names(out.calls, 'coo-test-command'), [], 'not run as whoever started the container')
+      assert.deepEqual(out.calls.slice(0, 2), [ID, worldAsked()], 'the WORLD is read as 1001:1001')
       // ... and started as another user, it is that folder the line names
       const asOther = box.run(shell, { world: undefined, uid: 2000, dotenv: `WORLD=${worldFor(world)}\n` })
       assert.equal(asOther.stdout, notRoot(2000, world))
@@ -528,7 +548,7 @@ for (const shell of SHELLS) {
         refused.stderr.startsWith('[entrypoint] refused: WORLD="build" resolves to /app/build: '),
         refused.stderr
       )
-      assert.deepEqual(refused.calls, [])
+      assert.deepEqual(refused.calls, beforeRefusal(0))
       // the environment wins over the file, as it does for the server
       const both = box.run(shell, { world: worldFor(other), dotenv: `WORLD=${worldFor(world)}\n` })
       assert.equal(both.status, 0, both.stderr)
@@ -536,15 +556,39 @@ for (const shell of SHELLS) {
       // ... an empty one too: the server takes WORLD for not set then, and so does the entrypoint
       const empty = box.run(shell, { world: '', dotenv: `WORLD=${worldFor(world)}\n` })
       assert.equal(empty.status, 0, empty.stderr)
-      assert.deepEqual(empty.calls, [COMMAND])
+      assert.deepEqual(empty.calls, [ID, worldAsked(), ['su-exec', '1001:1001', ...COMMAND]])
       assert.equal(empty.stdout, '')
       // a file without WORLD, and a file that is no .env text at all: no WORLD, the command at once
       for (const dotenv of ['PORT=3000\n', '\u0000\u0001 not = a "file\n']) {
         const none = box.run(shell, { world: undefined, dotenv })
         assert.equal(none.status, 0, none.stderr)
-        assert.deepEqual(none.calls, [COMMAND])
+        assert.deepEqual(none.calls, [ID, worldAsked(), ['su-exec', '1001:1001', ...COMMAND]])
         assert.equal(none.stderr, '')
       }
+      // a file in another folder, named by an option of the command itself (dotenv-flow reads its options from the
+      // server's arguments): the entrypoint hands the command's words to the reading, so it is that file's WORLD
+      const settings = path.join(box.dir, 'settings')
+      const third = path.join(box.dir, 'from-option')
+      fs.mkdirSync(settings)
+      fs.writeFileSync(path.join(settings, '.env'), `WORLD=${worldFor(third)}\n`)
+      for (const option of [[`--dotenv-flow-path=${settings}`], ['--dotenv-flow-path', settings]]) {
+        const command = [...COMMAND.slice(0, 2), ...option]
+        const byOption = box.run(shell, { world: undefined, args: command, dotenv: `WORLD=${worldFor(world)}\n` })
+        assert.equal(byOption.status, 0, byOption.stderr)
+        assert.match(byOption.stdout, new RegExp(`^\\[entrypoint\\] entries given to 1001:1001 under ${third}: `))
+        assert.deepEqual(byOption.calls.slice(0, 2), [ID, worldAsked(command)])
+        assert.deepEqual(byOption.calls.at(-1), ['su-exec', '1001:1001', ...command])
+      }
+      // dotenv-flow's debug lines (DOTENV_FLOW_DEBUG) go to stderr: the folder is still the folder
+      const debug = box.run(shell, {
+        world: undefined,
+        dotenv: `WORLD=${worldFor(world)}\n`,
+        extra: { DOTENV_FLOW_DEBUG: 'true' },
+      })
+      assert.equal(debug.status, 0, debug.stderr)
+      assert.match(debug.stdout, new RegExp(`^\\[entrypoint\\] entries given to 1001:1001 under ${world}: \\d+\\n`))
+      assert.match(debug.stderr, /dotenv-flow/)
+      assert.deepEqual(debug.calls.at(-1), ['su-exec', '1001:1001', ...COMMAND])
     } finally {
       box.remove()
     }
@@ -574,10 +618,12 @@ for (const shell of SHELLS) {
         const out = box.run(shell, { world: worldFor(world), ...how })
         assert.equal(out.status, 0, out.stderr)
         assert.equal(out.stdout, lines(world, 0, 0) + postgresLine(world))
-        assert.deepEqual(names(out.calls, 'su-exec'), [...checks(world), ['1001:1001', ...COMMAND]])
+        assert.deepEqual(suExec(out.calls), [...checks(world), ['1001:1001', ...COMMAND]])
+        // (which database: asked as 1001:1001, like the WORLD)
+        assert.deepEqual(asked(out.calls), [worldAsked().slice(3), databaseAsked()])
         const asOther = box.run(shell, { world: worldFor(world), uid: 2000, ...how })
         assert.equal(asOther.status, 0, asOther.stderr)
-        assert.equal(asOther.stdout, notRoot(2000, world) + postgresLine(world))
+        assert.equal(asOther.stdout, notRoot(2000, world) + postgresLine(world, 'uid 2000'))
         assert.deepEqual(asOther.calls, [['id', '-u'], COMMAND])
       }
       // any other DB_URI, or none: the server opens db.sqlite, and this one (it leads nowhere) stops the start
@@ -585,7 +631,7 @@ for (const shell of SHELLS) {
         const out = box.run(shell, { world: worldFor(world), extra })
         assert.equal(out.status, 1, JSON.stringify(extra))
         assert.ok(out.stderr.endsWith(`[entrypoint] 1001:1001 cannot read and write ${db}; not starting\n`))
-        assert.deepEqual(names(out.calls, 'su-exec').at(-1).slice(0, 2), ['1001:1001', 'test'])
+        assert.deepEqual(suExec(out.calls).at(-1).slice(0, 2), ['1001:1001', 'test'])
       }
       assert.equal(modeOf(elsewhere), 0o400)
     } finally {
@@ -655,7 +701,7 @@ for (const shell of SHELLS) {
       assert.equal(made.status, 0, made.stderr)
       assert.ok(fs.statSync(fresh).isDirectory())
       assert.match(made.stdout, /^\[entrypoint\] entries given to 1001:1001 under .*\/new\/world: \d+\n/)
-      assert.deepEqual(names(made.calls, 'su-exec'), [...checks(fresh), ['1001:1001', ...COMMAND]])
+      assert.deepEqual(suExec(made.calls), [...checks(fresh), ['1001:1001', ...COMMAND]])
 
       // a file where a folder of the path should be: refused by the decision, before anything is made
       const blocker = path.join(box.dir, 'a-file')
@@ -668,7 +714,7 @@ for (const shell of SHELLS) {
         ),
         blocked.stderr
       )
-      assert.deepEqual(blocked.calls, [])
+      assert.deepEqual(blocked.calls, beforeRefusal(0))
     } finally {
       box.remove()
     }
@@ -692,7 +738,7 @@ for (const shell of SHELLS) {
       assert.ok(failed.stderr.includes(`[entrypoint] could not give ${world.world} to 1001:1001`), failed.stderr)
       assert.match(failed.stderr, /not starting as root\n$/)
       assert.equal(failed.stdout, '')
-      assert.deepEqual(names(failed.calls, 'su-exec'), [])
+      assert.deepEqual(suExec(failed.calls), [])
       assert.deepEqual(names(failed.calls, 'coo-test-command'), [])
       assert.equal(groupOf(world.db), ids.other)
 
@@ -706,7 +752,7 @@ for (const shell of SHELLS) {
         silent.stderr
       )
       assert.equal(names(silent.calls, 'find').length, 3)
-      assert.deepEqual(names(silent.calls, 'su-exec'), [])
+      assert.deepEqual(suExec(silent.calls), [])
       assert.deepEqual(names(silent.calls, 'coo-test-command'), [])
 
       // the owners given, a mode the owner lacks: a chmod that fails, and one that changes nothing
@@ -719,7 +765,7 @@ for (const shell of SHELLS) {
         ),
         chmodFailed.stderr
       )
-      assert.deepEqual(names(chmodFailed.calls, 'su-exec'), [])
+      assert.deepEqual(suExec(chmodFailed.calls), [])
       const chmodSilent = box.run(shell, { world: worldFor(world.world), chmod: 'noop' })
       assert.equal(chmodSilent.status, 1)
       assert.ok(
@@ -728,7 +774,7 @@ for (const shell of SHELLS) {
         ),
         chmodSilent.stderr
       )
-      assert.deepEqual(names(chmodSilent.calls, 'su-exec'), [])
+      assert.deepEqual(suExec(chmodSilent.calls), [])
       assert.equal(modeOf(world.db), 0o400)
     } finally {
       box.remove()
@@ -783,9 +829,10 @@ test('the Dockerfile runs this script as its entrypoint, as root, and the server
   // the last COPY, and only where a bit is missing
   const lastCopy = production.lastIndexOf('\nCOPY ')
   const readable = production.indexOf(
-    '\nRUN find /app \\( -type f ! -perm -444 -o -type d ! -perm -555 \\) -exec chmod a+rX {} +\n'
+    '\nRUN find /app \\( -type f ! -perm -444 -o -type d ! -perm -555 \\) -exec chmod a+rX {} + && \\\n' +
+      '    find /app \\( -type f -o -type d \\) \\( -perm -020 -o -perm -002 \\) -exec chmod go-w {} +\n'
   )
-  assert.ok(readable > lastCopy, 'the modes are given after everything was copied')
+  assert.ok(readable > lastCopy, 'the modes are set after everything was copied')
   assert.ok(!/chown/.test(production), 'nothing in the image is given to nodeuser')
   // the entrypoint gives the rights up itself, after the chown: no USER, and no VOLUME
   assert.ok(!/^USER /m.test(dockerfile))
@@ -795,8 +842,13 @@ test('the Dockerfile runs this script as its entrypoint, as root, and the server
   assert.ok(!ignored.some(line => /^(scripts|\*\.sh|scripts\/.*|\*\.mjs)$/.test(line.trim())))
   // the decision it runs is in the image at the path it names: scripts/ is copied to /app/scripts
   assert.match(production, /\nCOPY --from=builder \/app\/scripts \.\/scripts\n/)
-  assert.ok(fs.readFileSync(script, 'utf8').includes('node /app/scripts/coo-world-folder.mjs && printf .'))
-  assert.ok(fs.readFileSync(script, 'utf8').includes('node /app/scripts/coo-world-folder.mjs --database'))
+  const entrypoint = fs.readFileSync(script, 'utf8')
+  assert.ok(entrypoint.includes('try node /app/scripts/coo-world-folder.mjs --world -- "$@" && printf .'))
+  assert.ok(entrypoint.includes('WORLD="$world" node /app/scripts/coo-world-folder.mjs --folder && printf .'))
+  assert.ok(entrypoint.includes('try node /app/scripts/coo-world-folder.mjs --database -- "$@"'))
+  // started as root, every `exec` of the command goes through su-exec: the two bare ones are behind a test of the uid
+  assert.equal(entrypoint.match(/^\s*exec su-exec 1001:1001 "\$@"$/gm).length, 2)
+  assert.equal(entrypoint.match(/^\s*exec "\$@"$/gm).length, 2)
   // ... and what it imports to read the .env files is a dependency the production stage keeps (`npm prune
   // --omit=dev` leaves `dependencies`), the one the server itself reads them with
   assert.match(

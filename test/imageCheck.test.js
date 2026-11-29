@@ -1946,7 +1946,7 @@ test('nonroot: the lines looked for are the ones the entrypoint, its decision an
   assert.equal(ENTRYPOINT_LINES.modes, '[entrypoint] entries given u+rw (files) or u+rwx (folders) under ')
   assert.equal(ENTRYPOINT_LINES.notRoot, '[entrypoint] started as uid ')
   assert.ok(entrypoint.includes('die "$who cannot read and write $db; not starting"'))
-  assert.ok(entrypoint.includes('who="uid $uid"'))
+  assert.ok(entrypoint.includes('  who="uid $uid"\n'))
   assert.equal(ENTRYPOINT_LINES.noDatabase, ' cannot read and write ')
   // the refusal, from the real decision (its app root is /app, which this machine does not have: the joined path is
   // what is decided on for build and /usr/local/bin alike)
@@ -1955,7 +1955,10 @@ test('nonroot: the lines looked for are the ones the entrypoint, its decision an
     ['build', '/app/build'],
     [SYSTEM_WORLD, fs.realpathSync('/usr/local/bin')],
   ]) {
-    const out = spawnSync(process.execPath, [cli], { encoding: 'utf8', env: { PATH: process.env.PATH, WORLD: world } })
+    const out = spawnSync(process.execPath, [cli, '--folder'], {
+      encoding: 'utf8',
+      env: { PATH: process.env.PATH, WORLD: world },
+    })
     assert.equal(out.status, 1)
     assert.ok(out.stderr.startsWith(refusal(world, folder)), out.stderr)
   }
@@ -2999,12 +3002,9 @@ test('image.yml: read-only, pinned to the commits ci.yml uses, no Docker action,
     'package.json',
     'package-lock.json',
     '.nvmrc',
-    'scripts/build*.mjs',
-    'scripts/lib/**',
-    'scripts/image-check.mjs',
-    // the image's entrypoint, and the decision on the world folder it runs (its library is in scripts/lib/)
-    'scripts/coo-entrypoint.sh',
-    'scripts/coo-world-folder.mjs',
+    // all of it: the build scripts, the entrypoint and the decision it runs, this check, and the image holds the
+    // folder itself (COPY --from=builder /app/scripts)
+    'scripts/**',
     // all of it: the server (build/index.js) and the client (build/public) are bundled from it, the final save
     // is in src/server/network/persistence.js, and the image holds src/ itself (the server copies the built-in
     // assets and collections from src/world when it starts, as 1001:1001)

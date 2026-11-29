@@ -5,8 +5,9 @@
 // real node, with the image's path of coo-world-folder.mjs mapped to this checkout's.)
 //   id               only `id -u` is answered: STUB_UID (0 for the root branch)
 //   su-exec          `su-exec 1001:1001 test …` (the entrypoint's last checks) runs the real `test` as the test's
-//                    own user, which stands for 1001 here as it does for `find`; any other command is recorded and
-//                    not run (it is the server)
+//                    own user, which stands for 1001 here as it does for `find`, and `su-exec 1001:1001 node …`
+//                    (the settings, read as the server's user) runs that node command the same way; any other
+//                    command is recorded and not run (it is the server)
 //   coo-test-command recorded
 //   chown            STUB_CHOWN 'apply' (the default): only `chown -h 1001:1001 <names…>` is accepted, and what it
 //                    stands for is done with the test's own ids: `chgrp -h <the test's group>` on the names (a test
@@ -49,6 +50,9 @@ switch (name) {
       process.exitCode = 2
     } else if (args[1] === 'test') {
       process.exitCode = run('test', args.slice(2))
+    } else if (args[1] === 'node') {
+      // (the `node` on the PATH: the test's wrapper, which finds coo-world-folder.mjs in the checkout)
+      process.exitCode = run('node', args.slice(2))
     }
     break
   case 'coo-test-command':

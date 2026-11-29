@@ -1539,7 +1539,8 @@ export async function runImageCheck({
     // SETTINGS_PATH, where DOTENV_FLOW_PATH sends dotenv-flow (the server reads its .env files with it; a file
     // mounted at /app/.env is read the same way, from the working directory). The entrypoint has to read WORLD as
     // the server will: the world folder is made and given, and the server is PID 1 as 1001:1001. An entrypoint that
-    // looked at its environment only would run the server as root here. (Left running: the cleanup removes it.)
+    // looked at its environment only would give nothing here (and the first one of this branch ran the server as
+    // root). (Left running: the cleanup removes it.)
     await createVolume(names.settingsVolume)
     const writeenv = await throwaway('writeenv', {
       user: '0',

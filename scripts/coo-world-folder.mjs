@@ -27,10 +27,13 @@
 // `dotenv-flow/config`, and so does this. What that module looks at is the same here as there, as long as the
 // entrypoint runs this
 //   - in the same working directory (it does: neither changes it),
-//   - with the part of the environment that decides the answer (WORLD, DB_URI, NODE_ENV, DEFAULT_NODE_ENV and
-//     the DOTENV_FLOW_* variables: the entrypoint passes those on, and PATH, and nothing else, so that nothing the
-//     container's settings could make node load, NODE_OPTIONS for one, runs here: what such a module would do to
-//     the settings is not seen),
+//   - with the settings that decide the answer. The entrypoint gives this process PATH as its whole environment,
+//     and hands it those settings on STANDARD INPUT, as `NAME=value` records that each end in a NUL character, for
+//     the names of SETTING_NAMES (scripts/lib/worldFolder.mjs) that are set: they are put into this process's
+//     environment before dotenv-flow is loaded. Not as words of the command (DB_URI may hold a password), and
+//     nothing else of the container's environment, so that nothing it could make node load, NODE_OPTIONS for
+//     one, runs here: what such a module would do to the settings is not seen. Run by hand with an environment
+//     and nothing on standard input, it reads that environment,
 //   - as the same user (the entrypoint runs these two questions as the user the command will run as, through
 //     su-exec when it was started as root: a .env file that user cannot read is not read here either),
 //   - and with the command's own arguments after `--` (dotenv-flow also reads options such as
@@ -38,15 +41,16 @@
 //     process's words too). A command that only starts the server from inside (`sh -c "node build/index.js
 //     --dotenv-flow-path=…"`) hides such an option from here.
 // By dotenv-flow's own rules a value in the environment wins over a file's, an empty one too (unless
-// DOTENV_FLOW_PURGE_DOTENV asks it to forget what `.env` holds first; that is its decision here and there alike).
+// DOTENV_FLOW_PURGE_DOTENV or the option `--dotenv-flow-purge-dotenv` asks it to forget what `.env` holds first;
+// that is its decision here and there alike).
 // One thing is changed, in this process only: dotenv-flow is told to be silent (DOTENV_FLOW_SILENT: the server
 // prints the warning about missing or unreadable .env files itself).
 // What this cannot see is a setting that reaches the server some other way: Node's own `--env-file`, a preloaded
 // module, a wrapper that sets or drops something (WORLD, or DB_URI alone) before it starts the server. The
-// entrypoint then prepares the folder of the WORLD read here (or none) and checks the database named here, and the
-// server, never root, runs on the ones it was given.
-import { writeSync } from 'node:fs'
-import { databaseKind, resolveWorldFolder } from './lib/worldFolder.mjs'
+// entrypoint then prepares the folder of the WORLD read here (or none) and, by the DB_URI read here, checks the
+// access to db.sqlite or skips that check, and the server, never root, runs on the ones it was given.
+import { readFileSync, writeSync } from 'node:fs'
+import { applySettings, databaseKind, resolveWorldFolder } from './lib/worldFolder.mjs'
 
 const QUESTIONS = ['--world', '--database', '--folder']
 
@@ -63,6 +67,9 @@ const answer = text => {
     fail(`could not write the answer to descriptor 3 (call this with \`3>&1\`): ${err?.code ?? err}`)
   }
 }
+
+// the settings the entrypoint handed over on standard input, into this process's environment
+const takeSettings = () => applySettings(process.env, readFileSync(0, 'utf8'))
 
 async function loadEnvFiles() {
   process.env.DOTENV_FLOW_SILENT = 'true'
@@ -89,6 +96,11 @@ async function main([question, ...rest]) {
       fail(`could not work out the world folder from WORLD: ${err?.message ?? err}`)
     }
     return
+  }
+  try {
+    takeSettings()
+  } catch (err) {
+    return fail(`could not take the settings from standard input: ${err?.message ?? err}`)
   }
   try {
     await loadEnvFiles()

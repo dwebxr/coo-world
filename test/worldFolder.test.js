@@ -11,9 +11,11 @@ import { spawnSync } from 'node:child_process'
 import { fileURLToPath } from 'node:url'
 import {
   CODE_FOLDERS,
+  SETTING_NAMES,
   SHARED_FOLDERS,
   SYSTEM_TREES,
   databaseKind,
+  parseSettings,
   resolveWorldFolder,
 } from '../scripts/lib/worldFolder.mjs'
 
@@ -285,8 +287,7 @@ test(
   t => {
     // The kernel's names are bytes. Read as text, a bad byte becomes U+FFFD, and the text is then the name of another
     // folder, which may exist: the entrypoint would give that one away and the server would open the real one.
-    // First on a stand-in (wherever this file's tests run): the system's realpath answers with the bytes
-    // /data/w<ff>rld
+    // First on a stand-in, which needs no such folder: the system's realpath answers with the bytes /data/w<ff>rld
     const bytes = Buffer.concat([Buffer.from('/data/w'), Buffer.from([0xff]), Buffer.from('rld')])
     assert.equal(bytes.toString('utf8'), '/data/w�rld')
     const asked = []
@@ -424,6 +425,38 @@ test('world folder: the CLI answers --folder, --world and --database', posixOnly
     assert.deepEqual([closed.status, closed.stdout], [2, ''])
     assert.match(closed.stderr, /^\[entrypoint\] could not write the answer to descriptor 3 /)
 
+    // the settings on standard input (how the entrypoint hands them over, with PATH as the whole environment):
+    // they count like the environment's, an empty value as empty, and before the .env files are read
+    const fed = (args, input) => {
+      const out = spawnSync(process.execPath, [cli, ...args], {
+        encoding: 'utf8',
+        cwd,
+        env: { PATH: process.env.PATH },
+        input,
+        stdio: ['pipe', 'pipe', 'pipe', 'pipe'],
+      })
+      assert.equal(out.stdout, '', `stdout of ${JSON.stringify(args)}`)
+      return [out.status, out.output[3], out.stderr]
+    }
+    assert.deepEqual(fed(['--world'], ''), [0, 'from-file', ''], 'nothing handed over: the .env file')
+    assert.deepEqual(fed(['--world'], 'WORLD=handed over\0'), [0, 'handed over', ''])
+    assert.deepEqual(fed(['--world'], 'WORLD=a=b\nc\0NODE_ENV=production\0'), [0, 'a=b\nc', ''])
+    assert.deepEqual(fed(['--world'], 'WORLD=\0'), [3, '', ''], 'an empty WORLD wins over the file, and is no WORLD')
+    assert.deepEqual(fed(['--world'], 'NODE_ENV=production\0'), [0, 'from-production', ''])
+    assert.deepEqual(fed(['--world'], `DOTENV_FLOW_PATH=${elsewhere}\0`), [0, 'from-elsewhere', ''])
+    assert.deepEqual(fed(['--database'], 'DB_URI=\0'), [0, 'sqlite\n', ''])
+    assert.deepEqual(fed(['--database'], 'DB_URI=postgresql://u:p@h/d\0WORLD=w\0'), [0, 'postgres\n', ''])
+    // a variable named hasOwnProperty: dotenv-flow then loads no file (the server's too), so the file's WORLD is none
+    assert.deepEqual(fed(['--world'], 'hasOwnProperty=x\0'), [3, '', ''])
+    // anything that is not one of the settings, or not a record, is an error: nothing is answered
+    for (const input of ['NODE_OPTIONS=--require=/x\0', 'WORLD=w', 'WORLD\0', 'WORLD=a\0WORLD=b\0', '=x\0', '\0']) {
+      const [status, answer, stderr] = fed(['--world'], input)
+      assert.deepEqual([status, answer], [2, ''], JSON.stringify(input))
+      assert.match(stderr, /^\[entrypoint\] could not take the settings from standard input: /)
+    }
+    // (--folder takes nothing from standard input)
+    assert.deepEqual(fed(['--folder'], 'WORLD=world\0'), [1, '', '[entrypoint] refused: WORLD="" names no folder\n'])
+
     // --database: what the server would open
     assert.deepEqual(call(['--database']), [0, 'postgres\n', ''], 'DB_URI from the .env file')
     assert.deepEqual(call(['--database'], { DB_URI: '' }), [0, 'sqlite\n', ''], 'an empty one in the environment wins')
@@ -487,4 +520,27 @@ test('world folder: the database the entrypoint expects is the one the server op
     source,
     /if \(isPostgres\) \{[\s\S]*?\} else \{\s+db = Knex\(\{\s+client: 'better-sqlite3',\s+connection: \{\s+filename: path\.join\(worldDir, '\/db\.sqlite'\),/
   )
+})
+
+test('world folder: the settings records the entrypoint hands over', () => {
+  assert.deepEqual(parseSettings(''), [])
+  assert.deepEqual(parseSettings('WORLD=world\0DB_URI=\0'), [
+    ['WORLD', 'world'],
+    ['DB_URI', ''],
+  ])
+  // a value is everything after the first `=`, line breaks and further `=` included
+  assert.deepEqual(parseSettings('DOTENV_FLOW_PATTERN=a=b\n=c\0'), [['DOTENV_FLOW_PATTERN', 'a=b\n=c']])
+  for (const name of SETTING_NAMES) assert.deepEqual(parseSettings(`${name}=x\0`), [[name, 'x']])
+  for (const [text, why] of [
+    ['WORLD=world', /do not end in a NUL character/],
+    ['WORLD\0', /hold "WORLD", which is not one of them/],
+    ['world=x\0', /hold "world", which is not one of them/],
+    ['NODE_OPTIONS=x\0', /hold "NODE_OPTIONS", which is not one of them/],
+    ['=x\0', /hold "", which is not one of them/],
+    ['\0', /hold "", which is not one of them/],
+    ['WORLD=a\0WORLD=b\0', /hold WORLD twice/],
+    ['__proto__=x\0', /hold "__proto__", which is not one of them/],
+  ]) {
+    assert.throws(() => parseSettings(text), why, JSON.stringify(text))
+  }
 })

@@ -25,6 +25,7 @@ import os from 'node:os'
 import path from 'node:path'
 import { spawnSync } from 'node:child_process'
 import { fileURLToPath } from 'node:url'
+import { SETTING_NAMES } from '../scripts/lib/worldFolder.mjs'
 
 const root = fileURLToPath(new URL('..', import.meta.url))
 const script = path.join(root, 'scripts/coo-entrypoint.sh')
@@ -99,16 +100,30 @@ function sandbox() {
     if (dotenv === null) fs.rmSync(envFile, { force: true })
     else fs.writeFileSync(envFile, dotenv)
     const out = spawnSync(shell, [script, ...args], { encoding: 'utf8', env, cwd: dir, timeout: 30_000 })
-    // a question about the settings: the environment the entrypoint spelled out for it is kept apart
-    const settings = []
-    const shown = calls().map(call => {
-      const at = call.indexOf('/app/scripts/coo-world-folder.mjs')
-      if (call[0] !== 'su-exec' || call[2] !== 'env' || at === -1) return call
-      assert.deepEqual([call[3], call[at - 1]], ['-i', 'node'], JSON.stringify(call))
-      settings.push(call.slice(4, at - 1))
-      return [...call.slice(0, 4), '…', ...call.slice(at - 1)]
+    // a question about the settings: its PATH is shown as `…`, and what it got on standard input is kept apart
+    const raw = calls()
+    const shown = raw.map(call => {
+      if (call[0] !== 'su-exec' || call[2] !== 'env' || call[6] !== '/app/scripts/coo-world-folder.mjs') return call
+      assert.deepEqual(call.slice(3, 6), ['-i', `PATH=${PATH}`, 'node'], JSON.stringify(call))
+      return [...call.slice(0, 4), '…', ...call.slice(5)]
     })
-    return { status: out.status, stdout: out.stdout, stderr: out.stderr, calls: shown, settings, PATH }
+    const stdinFile = path.join(dir, 'stdin.jsonl')
+    const settings = !fs.existsSync(stdinFile)
+      ? []
+      : fs
+          .readFileSync(stdinFile, 'utf8')
+          .trim()
+          .split('\n')
+          .map(line => JSON.parse(line))
+          .map(text => {
+            assert.ok(text === '' || text.endsWith('\0'), 'each record ends in a NUL character')
+            return text === '' ? [] : text.slice(0, -1).split('\0')
+          })
+    fs.rmSync(stdinFile, { force: true })
+    const envFile2 = path.join(dir, 'env.json')
+    const commandEnv = fs.existsSync(envFile2) ? JSON.parse(fs.readFileSync(envFile2, 'utf8')) : null
+    fs.rmSync(envFile2, { force: true })
+    return { status: out.status, stdout: out.stdout, stderr: out.stderr, calls: shown, raw, settings, commandEnv }
   }
   return { dir, run, remove: () => fs.rmSync(dir, { recursive: true, force: true }) }
 }
@@ -169,11 +184,12 @@ function makeWorld(base, { own, other }) {
 }
 
 const names = (calls, stand) => calls.filter(call => call[0] === stand).map(call => call.slice(1))
-// Started as root, the entrypoint reads the server's settings as 1001:1001: `su-exec 1001:1001 env -i PATH=…
-// [NAME=value …] node /app/scripts/coo-world-folder.mjs --world|--database -- <the command>`. A run's calls show
-// such a question with `…` in place of the environment it spelled out (which is in the run's `settings`, one list
-// of words per question). `asked` is those questions, in order, from the helper's path on; `suExec` is everything
-// else it ran through su-exec (its `test` checks, and the command).
+// Started as root, the entrypoint reads the server's settings as 1001:1001: `su-exec 1001:1001 env -i PATH=… node
+// /app/scripts/coo-world-folder.mjs --world|--database -- <the command>`, with the settings on that command's
+// standard input. A run's calls show such a question with `…` in place of its PATH; what it was given on standard
+// input is in the run's `settings` (one list of `NAME=value` records per question). `asked` is those questions, in
+// order, from the helper's path on; `suExec` is everything else it ran through su-exec (its `test` checks, and the
+// command).
 const HELPER = '/app/scripts/coo-world-folder.mjs'
 const AS_SERVICE = ['1001:1001', 'env', '-i', '…', 'node']
 const isQuestion = args => AS_SERVICE.every((word, i) => args[i] === word)
@@ -606,7 +622,7 @@ for (const shell of SHELLS) {
     }
   })
 
-  test(`the entrypoint (${shell}): the settings are read with an environment of their own: PATH and what decides the answer`, t => {
+  test(`the entrypoint (${shell}): the settings are read with PATH as the whole environment, and get what decides the answer on standard input`, t => {
     const reason = skipReason() ?? (available(shell) ? null : `${shell} is not installed`)
     if (reason) return skipOrFail(t, reason)
     const { box, reason: tmp } = usableBox()
@@ -618,15 +634,17 @@ for (const shell of SHELLS) {
       fs.mkdirSync(settingsFolder)
       fs.writeFileSync(path.join(world, 'db.sqlite'), 'x')
       const value = 'a "quoted" $HOME `id` $(id) value\nwith a line break'
+      const uri = 'postgres://world:the-database-password@db.internal/world'
       const out = box.run(shell, {
         world: worldFor(world),
         extra: {
-          // what decides the answer: passed on when set, an empty value as empty
-          DB_URI: '',
+          // what decides the answer: handed on when set, an empty value as empty
+          DB_URI: uri,
           NODE_ENV: 'production',
+          DEFAULT_NODE_ENV: '',
           DOTENV_FLOW_PATH: settingsFolder,
           DOTENV_FLOW_PATTERN: value,
-          // what could make node load something first, and the rest of a container's settings: not passed on
+          // what could make node load something first, and the rest of a container's settings: not handed on
           NODE_OPTIONS: '--no-warnings',
           NODE_COMPILE_CACHE: path.join(box.dir, 'cache'),
           OPENSSL_CONF: path.join(box.dir, 'openssl.cnf'),
@@ -636,30 +654,123 @@ for (const shell of SHELLS) {
         },
       })
       assert.equal(out.status, 0, out.stderr)
+      assert.equal(out.stdout, lines(world, 0, 0) + postgresLine(world))
       const expected = [
-        `PATH=${out.PATH}`,
-        // (in the order the script spells them: the last name of its list first)
-        `DOTENV_FLOW_PATTERN=${value}`,
-        `DOTENV_FLOW_PATH=${settingsFolder}`,
-        'NODE_ENV=production',
-        'DB_URI=',
         `WORLD=${worldFor(world)}`,
+        `DB_URI=${uri}`,
+        'NODE_ENV=production',
+        'DEFAULT_NODE_ENV=',
+        `DOTENV_FLOW_PATH=${settingsFolder}`,
+        `DOTENV_FLOW_PATTERN=${value}`,
       ]
-      // the WORLD before the walk and after it, and the database: the same environment each time
+      // the WORLD before the walk and after it, and the database: the same settings each time
       assert.deepEqual(out.settings, [expected, expected, expected])
       assert.deepEqual(asked(out.calls), [question('--world'), question('--world'), question('--database')])
-      // with nothing of it set: PATH alone
+      // DB_URI can hold a password: it is in no command's words (which others on the host can read), nor in what
+      // the entrypoint printed
+      assert.ok(!JSON.stringify(out.raw).includes('the-database-password'), "the password is among a command's words")
+      assert.ok(!(out.stdout + out.stderr).includes('the-database-password'))
+      // with nothing of it set: nothing is handed on
       const bare = box.run(shell, { world: undefined })
-      assert.deepEqual(bare.settings, [[`PATH=${bare.PATH}`]])
-      // the names the script passes on are WORLD, DB_URI and the ones dotenv-flow reads from the environment
+      assert.deepEqual(bare.settings, [[]])
+      // the names the script hands on are the helper's list: WORLD, DB_URI, the ones dotenv-flow reads from the
+      // environment, and the one name it trips over
       const passed = fs
         .readFileSync(script, 'utf8')
-        .match(/^SETTINGS="([^"]+)"$/m)[1]
+        .match(/^coo_settings="([^"]+)"$/m)[1]
         .split(' ')
       const dotenvFlow = fs.readFileSync(path.join(root, 'node_modules/dotenv-flow/lib/env-options.js'), 'utf8')
       const read = [...dotenvFlow.slice(0, dotenvFlow.indexOf('};')).matchAll(/^\s+([A-Z_]+): '/gm)].map(m => m[1])
       assert.ok(read.length >= 8, `the names dotenv-flow reads were found (${read})`)
-      assert.deepEqual(passed, ['WORLD', 'DB_URI', ...read])
+      assert.deepEqual(passed, ['WORLD', 'DB_URI', ...read, 'hasOwnProperty'])
+      assert.deepEqual(passed, SETTING_NAMES)
+
+      // `hasOwnProperty` as a variable: dotenv-flow then loads no .env file, in the server and so in the helper. A
+      // WORLD that only the file holds is no WORLD: nothing is prepared (without the name on the list, the helper
+      // would read the file and root would prepare a folder the server never uses)
+      const trip = { hasOwnProperty: 'set by someone' }
+      const fromFile = `WORLD=${worldFor(path.join(box.dir, 'never'))}\n`
+      const server = spawnSync(
+        process.execPath,
+        [
+          '--input-type=module',
+          '-e',
+          "await import('dotenv-flow/config'); process.stdout.write(String(process.env.WORLD))",
+        ],
+        { encoding: 'utf8', cwd: root, env: { PATH: process.env.PATH, DOTENV_FLOW_PATH: box.dir, ...trip } }
+      )
+      fs.writeFileSync(path.join(box.dir, '.env'), fromFile)
+      const loaded = spawnSync(
+        process.execPath,
+        [
+          '--input-type=module',
+          '-e',
+          "await import('dotenv-flow/config'); process.stdout.write(String(process.env.WORLD))",
+        ],
+        { encoding: 'utf8', cwd: root, env: { PATH: process.env.PATH, DOTENV_FLOW_PATH: box.dir, ...trip } }
+      )
+      assert.deepEqual([server.stdout, loaded.stdout], ['undefined', 'undefined'], 'what the server would read')
+      const tripped = box.run(shell, { world: undefined, dotenv: fromFile, extra: trip })
+      assert.equal(tripped.status, 0, tripped.stderr)
+      assert.deepEqual(tripped.settings, [['hasOwnProperty=set by someone']])
+      assert.deepEqual(tripped.calls, [ID, worldAsked(), ['su-exec', '1001:1001', ...COMMAND]])
+      assert.equal(fs.existsSync(path.join(box.dir, 'never')), false)
+    } finally {
+      box.remove()
+    }
+  })
+
+  test(`the entrypoint (${shell}): the command gets the environment as it came in, whatever the script calls its own variables`, t => {
+    const reason = skipReason() ?? (available(shell) ? null : `${shell} is not installed`)
+    if (reason) return skipOrFail(t, reason)
+    const { box, reason: tmp } = usableBox()
+    if (tmp) return skipOrFail(t, tmp)
+    try {
+      const world = path.join(box.dir, 'world')
+      fs.mkdirSync(world)
+      fs.writeFileSync(path.join(world, 'db.sqlite'), 'x')
+      // names a script like this one would use for itself (and did): were it to assign to one of them, the command
+      // would get the script's value in place of the container's
+      const theirs = {
+        SETTINGS: '/config/server.json',
+        path: 'their path',
+        dir: 'their dir',
+        uid: 'their uid',
+        who: 'they',
+        world: 'their world',
+        status: 'their status',
+        name: 'their name',
+        value: 'their value',
+        question: 'their question',
+        db: 'their db',
+        kind: 'their kind',
+        given: 'their given',
+        left: 'their left',
+        modes: 'their modes',
+        again: 'their again',
+      }
+      const extra = { ...theirs, STUB_SHOW_ENV: Object.keys(theirs).join(' ') }
+      for (const uid of [0, 2000]) {
+        const out = box.run(shell, { world: worldFor(world), uid, extra })
+        assert.equal(out.status, 0, out.stderr)
+        assert.deepEqual(out.commandEnv, theirs, `uid ${uid}`)
+        // ... and with no WORLD at all
+        const none = box.run(shell, { world: undefined, uid, extra })
+        assert.deepEqual(none.commandEnv, theirs, `uid ${uid}, no WORLD`)
+      }
+      // every variable the script assigns begins coo_
+      const code = fs
+        .readFileSync(script, 'utf8')
+        .split('\n')
+        .filter(line => !/^\s*#/.test(line))
+        .join('\n')
+      const assigned = [...code.matchAll(/(?:^|\|\| |; |\bfor )\s*([A-Za-z_][A-Za-z0-9_]*)(?:=| in )/gm)].map(m => m[1])
+      assert.ok(assigned.length > 20, `the assignments were found (${assigned.length})`)
+      assert.deepEqual([...new Set(assigned.filter(name => !name.startsWith('coo_')))], [])
+      assert.deepEqual(
+        [...new Set(code.match(/\beval "[^\n]*/g))],
+        ['eval "[ -n \\"\\${$coo_name+set}\\" ]"; then', 'eval "coo_value=\\$$coo_name"']
+      )
     } finally {
       box.remove()
     }
@@ -990,18 +1101,21 @@ test('the Dockerfile runs this script as its entrypoint, as root, and the server
   // the decision it runs is in the image at the path it names: scripts/ is copied to /app/scripts
   assert.match(production, /\nCOPY --from=builder \/app\/scripts \.\/scripts\n/)
   const entrypoint = fs.readFileSync(script, 'utf8')
-  assert.ok(entrypoint.includes('  set -- node /app/scripts/coo-world-folder.mjs "$question" -- "$@"\n'))
-  assert.ok(entrypoint.includes('  try env -i PATH="$path" "$@" 3>&1 1>&2\n'))
+  assert.ok(
+    entrypoint.includes(
+      '  settings | try env -i PATH="$coo_path" node /app/scripts/coo-world-folder.mjs "$coo_question" -- "$@" 3>&1 1>&2\n'
+    )
+  )
   assert.ok(entrypoint.includes('  ask --world "$@" && printf .\n'))
   assert.ok(
     entrypoint.includes(
-      '{ env -i PATH="$path" WORLD="$world" node /app/scripts/coo-world-folder.mjs --folder 3>&1 1>&2; } && printf .'
+      '{ env -i PATH="$coo_path" WORLD="$coo_world" node /app/scripts/coo-world-folder.mjs --folder 3>&1 1>&2; } && printf .'
     )
   )
-  assert.ok(entrypoint.includes('    kind="$(ask --database "$@")" ||\n'))
+  assert.ok(entrypoint.includes('    coo_kind="$(ask --database "$@")" ||\n'))
   // (the helper is run from those two places and no other, and never without an environment of its own)
   assert.equal(entrypoint.match(/^[^#\n]*coo-world-folder\.mjs/gm).length, 2)
-  assert.equal(entrypoint.match(/^[^#\n]*\benv -i PATH="\$path" /gm).length, 2)
+  assert.equal(entrypoint.match(/^[^#\n]*\benv -i PATH="\$coo_path" /gm).length, 2)
   assert.ok(!/^[^#\n]*\bnode\b(?! \/app\/scripts\/coo-world-folder\.mjs)/m.test(entrypoint.replace(/^\s*#.*$/gm, '')))
   // started as root, every `exec` of the command goes through su-exec: the two bare ones are behind a test of the uid
   assert.equal(entrypoint.match(/^\s*exec su-exec 1001:1001 "\$@"$/gm).length, 2)

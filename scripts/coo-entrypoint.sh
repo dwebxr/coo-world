@@ -52,8 +52,10 @@
 # opens read-only: the server starts, /health answers, and no save is written.
 #
 # Names, links and mounts:
-# - Every expansion is quoted, so a WORLD with spaces, or one that begins with a dash, is one word wherever it is
-#   used. The folder is always an absolute path, so neither `mkdir` nor `find` can take it for an option, and the
+# - Every expansion of a value is quoted, so a WORLD with spaces, or one that begins with a dash, is one word
+#   wherever it is used (the one expansion that is split on purpose is the fixed list of setting names).
+# - This script's own variables all begin `coo_`: it assigns to them, and an assignment to a name that came in
+#   with the environment would change that variable for the command too. The folder is always an absolute path, so neither `mkdir` nor `find` can take it for an option, and the
 #   names `find` hands to `chown` and `chmod` all begin with it.
 # - `find` does not follow symbolic links (no -L, no -H), and `chown -h` changes a link itself, never what it points
 #   to. So a link inside the world folder to something outside it gives nothing outside away. Modes are changed on
@@ -93,43 +95,48 @@ die() {
 
 [ "$#" -gt 0 ] || die "no command to run"
 
-# Who the command will run as. `try` runs a command as that user, and $who names them in the messages.
-uid="$(id -u)" || die "could not tell which user this runs as"
-if [ "$uid" = 0 ]; then
-  who=1001:1001
+# Who the command will run as. `try` runs a command as that user, and $coo_who names them in the messages.
+coo_uid="$(id -u)" || die "could not tell which user this runs as"
+if [ "$coo_uid" = 0 ]; then
+  coo_who=1001:1001
   try() {
     su-exec 1001:1001 "$@"
   }
 else
-  who="uid $uid"
+  coo_who="uid $coo_uid"
   try() {
     "$@"
   }
 fi
 
 # A question to coo-world-folder.mjs about the server's settings ($1: --world or --database; then the command's
-# words), asked as the user the command will run as. Of the container's environment that process gets PATH and the
-# variables that decide the answer, each only if it is set (an empty one is passed on as empty): WORLD, DB_URI, and
-# the ones dotenv-flow reads (SETTINGS). Nothing else: what the rest could make node load before it runs the
-# helper (NODE_OPTIONS, NODE_COMPILE_CACHE, OPENSSL_CONF, …) is the server's business. The walk below relies on
-# nothing else running in the container, and code that the service user can write, run here, could leave a
-# process behind that renames folders under it. The helper answers on descriptor 3, which is what `$(...)` takes
-# from the callers below, and its stdout goes to stderr: whatever else writes to stdout in that process
+# words), asked as the user the command will run as. That process gets PATH as its whole environment, and on its
+# standard input the settings that decide the answer, each only if it is set (an empty one as empty), as
+# `NAME=value` records that end in a NUL byte: WORLD, DB_URI, the variables dotenv-flow reads, and one name
+# dotenv-flow trips over (it calls `process.env.hasOwnProperty`, so a variable of that name changes what it does,
+# for the server and so for this). On standard input, not as words of the command: DB_URI may hold a password, and
+# a process's words can be read by others. Nothing else of the environment: what the rest could make node load
+# before it runs the helper (NODE_OPTIONS, NODE_COMPILE_CACHE, OPENSSL_CONF, …) is the server's business. The walk
+# below relies on nothing else writing the world, and code that the service user can write, run here, could leave
+# a process behind that renames folders under it. The helper answers on descriptor 3, which is what `$(...)`
+# takes from the callers below, and its stdout goes to stderr: whatever else writes to stdout in that process
 # (dotenv-flow's debug lines) is not taken for the answer.
 # (a PATH for the processes started with an environment of their own, should this one have none)
-path="${PATH:-/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin}"
-SETTINGS="WORLD DB_URI NODE_ENV DEFAULT_NODE_ENV DOTENV_FLOW_PATH DOTENV_FLOW_PATTERN DOTENV_FLOW_ENCODING DOTENV_FLOW_PURGE_DOTENV DOTENV_FLOW_DEBUG DOTENV_FLOW_SILENT"
-ask() {
-  question="$1"
-  shift
-  set -- node /app/scripts/coo-world-folder.mjs "$question" -- "$@"
-  # (the names are the fixed ones above; a value is never read as shell text: `eval` only spells `"NAME=$NAME"`)
-  for name in $SETTINGS; do
-    if eval "[ -n \"\${$name+set}\" ]"; then
-      eval "set -- \"$name=\$$name\" \"\$@\""
+coo_path="${PATH:-/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin}"
+coo_settings="WORLD DB_URI NODE_ENV DEFAULT_NODE_ENV DOTENV_FLOW_PATH DOTENV_FLOW_PATTERN DOTENV_FLOW_ENCODING DOTENV_FLOW_PURGE_DOTENV DOTENV_FLOW_DEBUG DOTENV_FLOW_SILENT hasOwnProperty"
+settings() {
+  # (the names are the fixed ones above; a value is never read as shell text: `eval` only spells `value=$NAME`)
+  for coo_name in $coo_settings; do
+    if eval "[ -n \"\${$coo_name+set}\" ]"; then
+      eval "coo_value=\$$coo_name"
+      printf '%s=%s\0' "$coo_name" "$coo_value"
     fi
   done
-  try env -i PATH="$path" "$@" 3>&1 1>&2
+}
+ask() {
+  coo_question="$1"
+  shift
+  settings | try env -i PATH="$coo_path" node /app/scripts/coo-world-folder.mjs "$coo_question" -- "$@" 3>&1 1>&2
 }
 
 # The server's WORLD (--world: exit 3 when there is none). The trailing dot keeps a line break at the end of the
@@ -137,133 +144,133 @@ ask() {
 effective_world() {
   ask --world "$@" && printf .
 }
-status=0
-world="$(effective_world "$@")" || status=$?
-case "$status" in
+coo_status=0
+coo_world="$(effective_world "$@")" || coo_status=$?
+case "$coo_status" in
   0) ;;
   3)
     # no WORLD: nothing to give, and the server will say so itself. Not as root all the same
-    if [ "$uid" = 0 ]; then
+    if [ "$coo_uid" = 0 ]; then
       exec su-exec 1001:1001 "$@"
     fi
     exec "$@"
     ;;
-  *) die "not starting: the server's WORLD could not be read (exit code $status of the reading; why: above)" ;;
+  *) die "not starting: the server's WORLD could not be read (exit code $coo_status of the reading; why: above)" ;;
 esac
-world="${world%.}"
+coo_world="${coo_world%.}"
 
 # The folder for that WORLD, or exit 1 with the reason (coo-world-folder.mjs --folder, as this script's own user:
 # root sees every folder on the way). That process gets WORLD and PATH and nothing else of the environment
 # (`env -i`): what the container's settings would make node load or write is the server's business, as 1001:1001,
 # not this one's as root. The answer on descriptor 3 and the dot as above.
 world_folder() {
-  { env -i PATH="$path" WORLD="$world" node /app/scripts/coo-world-folder.mjs --folder 3>&1 1>&2; } && printf .
+  { env -i PATH="$coo_path" WORLD="$coo_world" node /app/scripts/coo-world-folder.mjs --folder 3>&1 1>&2; } && printf .
 }
-status=0
-dir="$(world_folder)" || status=$?
-case "$status" in
+coo_status=0
+coo_dir="$(world_folder)" || coo_status=$?
+case "$coo_status" in
   0) ;;
   1) die "not starting: WORLD names no folder that may be given to 1001:1001 (why: above)" ;;
-  *) die "not starting: the world folder could not be worked out (exit code $status of the decision; why: above)" ;;
+  *) die "not starting: the world folder could not be worked out (exit code $coo_status of the decision; why: above)" ;;
 esac
-dir="${dir%.}"
-[ -n "$dir" ] || die "not starting: no world folder was worked out from WORLD"
+coo_dir="${coo_dir%.}"
+[ -n "$coo_dir" ] || die "not starting: no world folder was worked out from WORLD"
 
 # What the server needs of db.sqlite before it can save, tried as the user the command will run as. A database that
 # cannot be written, or one in a folder that cannot, loads all the same, and then no change is saved: the server is
 # not started on one. Not tried when the server would open PostgreSQL instead (its own decision, on the settings as
 # that user reads them: coo-world-folder.mjs --database). Its arguments are the command's.
 check_database() {
-  db="$dir/db.sqlite"
-  if [ -e "$db" ] || [ -L "$db" ]; then
-    kind="$(ask --database "$@")" ||
+  coo_db="$coo_dir/db.sqlite"
+  if [ -e "$coo_db" ] || [ -L "$coo_db" ]; then
+    coo_kind="$(ask --database "$@")" ||
       die "could not tell which database the server would open; not starting"
-    case "$kind" in
+    case "$coo_kind" in
       sqlite) ;;
       postgres)
-        say "DB_URI names a PostgreSQL database: whether $who can read and write $db is not checked (the server does not open it)"
+        say "DB_URI names a PostgreSQL database: whether $coo_who can read and write $coo_db is not checked (the server does not open it)"
         return 0
         ;;
-      *) die "could not tell which database the server would open (got: $kind); not starting" ;;
+      *) die "could not tell which database the server would open (got: $coo_kind); not starting" ;;
     esac
-    { try test -r "$db" && try test -w "$db"; } ||
-      die "$who cannot read and write $db; not starting"
+    { try test -r "$coo_db" && try test -w "$coo_db"; } ||
+      die "$coo_who cannot read and write $coo_db; not starting"
     # SQLite keeps its journal beside the database it has open, which is beside the file a link leads to when
     # db.sqlite is one.
-    db_real=$(readlink -f "$db") || die "$db cannot be resolved; not starting"
+    coo_db_real=$(readlink -f "$coo_db") || die "$coo_db cannot be resolved; not starting"
     # (the folder by cutting the name off, not by `dirname` in a command substitution: that would drop a newline a
     # folder's name ends with, and the check would look at another folder)
-    db_dir=${db_real%/*}
-    [ -n "$db_dir" ] || db_dir=/
-    { try test -w "$db_dir" && try test -x "$db_dir"; } ||
-      die "$who cannot write or search $db_dir, the folder of the database ($db): SQLite keeps its journal there; not starting"
+    coo_db_dir=${coo_db_real%/*}
+    [ -n "$coo_db_dir" ] || coo_db_dir=/
+    { try test -w "$coo_db_dir" && try test -x "$coo_db_dir"; } ||
+      die "$coo_who cannot write or search $coo_db_dir, the folder of the database ($coo_db): SQLite keeps its journal there; not starting"
   fi
 }
 
-if [ "$uid" != 0 ]; then
-  say "started as uid $uid, not as root: nothing under $dir changes owner, and the command runs as that user"
+if [ "$coo_uid" != 0 ]; then
+  say "started as uid $coo_uid, not as root: nothing under $coo_dir changes owner, and the command runs as that user"
   check_database "$@"
   exec "$@"
 fi
 
-mkdir -p "$dir" || die "could not create $dir; not starting"
-[ -d "$dir" ] || die "$dir is not a folder; not starting"
+mkdir -p "$coo_dir" || die "could not create $coo_dir; not starting"
+[ -d "$coo_dir" ] || die "$coo_dir is not a folder; not starting"
 # decided again, now that the folder exists: it has to be the same one
-again="$(world_folder)" || die "not starting: after it was made, $dir may not be given to 1001:1001 (why: above)"
-[ "${again%.}" = "$dir" ] || die "not starting: the world folder changed while it was made ($dir, then ${again%.})"
+coo_again="$(world_folder)" || die "not starting: after it was made, $coo_dir may not be given to 1001:1001 (why: above)"
+[ "${coo_again%.}" = "$coo_dir" ] || die "not starting: the world folder changed while it was made ($coo_dir, then ${coo_again%.})"
 
-# One dot for each entry the `find` arguments after "$dir" select. Counted in dots, not in lines of names, so that a
+# One dot for each entry the `find` arguments after "$coo_dir" select. Counted in dots, not in lines of names, so that a
 # name with a line break in it counts once. `find` runs `printf` with as many names as fit on a command line; the
 # format is used once per name, and `%.0s` prints nothing of the name.
 count() {
-  find "$dir" -xdev "$@" -exec printf '.%.0s' {} +
+  find "$coo_dir" -xdev "$@" -exec printf '.%.0s' {} +
 }
 
 # Owners: what is not 1001:1001's
 not_theirs() {
   count \( ! -user 1001 -o ! -group 1001 \)
 }
-given="$(not_theirs)" || die "could not look through $dir; not starting"
-if [ -n "$given" ]; then
-  find "$dir" -xdev \( ! -user 1001 -o ! -group 1001 \) -exec chown -h 1001:1001 {} + ||
-    die "could not give $dir to 1001:1001 (a read-only volume, or a file system on which root may not change owners); not starting as root"
+coo_given="$(not_theirs)" || die "could not look through $coo_dir; not starting"
+if [ -n "$coo_given" ]; then
+  find "$coo_dir" -xdev \( ! -user 1001 -o ! -group 1001 \) -exec chown -h 1001:1001 {} + ||
+    die "could not give $coo_dir to 1001:1001 (a read-only volume, or a file system on which root may not change owners); not starting as root"
   # an exit code of 0 from `find` is not taken as proof that every `chown` worked (BusyBox find reports only the
   # last batch of names): what is left is counted again
-  left="$(not_theirs)" || die "could not look through $dir after the chown; not starting"
-  [ -z "$left" ] ||
-    die "could not give $dir to 1001:1001: ${#left} of ${#given} entries are still not theirs after the chown; not starting as root"
+  coo_left="$(not_theirs)" || die "could not look through $coo_dir after the chown; not starting"
+  [ -z "$coo_left" ] ||
+    die "could not give $coo_dir to 1001:1001: ${#coo_left} of ${#coo_given} entries are still not theirs after the chown; not starting as root"
 fi
-say "entries given to 1001:1001 under $dir: ${#given}"
+say "entries given to 1001:1001 under $coo_dir: ${#coo_given}"
 
 # Modes: files the owner cannot read and write, folders it cannot read, write and search. `-perm -600`: all of the
 # bits of 0600 are set (BusyBox find's `-perm -MODE`); `! -perm -600`: one of them is missing.
 lacking() {
   count \( -type f ! -perm -600 -o -type d ! -perm -700 \)
 }
-modes="$(lacking)" || die "could not look through $dir; not starting"
-if [ -n "$modes" ]; then
-  { find "$dir" -xdev -type f ! -perm -600 -exec chmod u+rw {} + &&
-    find "$dir" -xdev -type d ! -perm -700 -exec chmod u+rwx {} +; } ||
-    die "could not give the owner read and write under $dir (a read-only volume?); not starting"
-  left="$(lacking)" || die "could not look through $dir after the chmod; not starting"
-  [ -z "$left" ] ||
-    die "could not give the owner read and write under $dir: ${#left} of ${#modes} entries still lack it after the chmod; not starting"
+coo_modes="$(lacking)" || die "could not look through $coo_dir; not starting"
+if [ -n "$coo_modes" ]; then
+  { find "$coo_dir" -xdev -type f ! -perm -600 -exec chmod u+rw {} + &&
+    find "$coo_dir" -xdev -type d ! -perm -700 -exec chmod u+rwx {} +; } ||
+    die "could not give the owner read and write under $coo_dir (a read-only volume?); not starting"
+  coo_left="$(lacking)" || die "could not look through $coo_dir after the chmod; not starting"
+  [ -z "$coo_left" ] ||
+    die "could not give the owner read and write under $coo_dir: ${#coo_left} of ${#coo_modes} entries still lack it after the chmod; not starting"
 fi
-say "entries given u+rw (files) or u+rwx (folders) under $dir: ${#modes}"
+say "entries given u+rw (files) or u+rwx (folders) under $coo_dir: ${#coo_modes}"
 
 # The server's WORLD once more, now that 1001:1001 owns the world and can read what is in it: it has to be the one
 # the folder was prepared for. (A .env file the service user could not read before, because it is or leads into
 # the world, would otherwise give the server another WORLD than the one read above.)
 # (a reading that fails or finds no WORLD leaves no dot behind, and so is not the same either)
-world_now="$(effective_world "$@")" || world_now=
-[ "$world_now" = "$world." ] ||
-  die "not starting: the server's WORLD is not the same after $dir was given to 1001:1001 as before (a .env file inside the world?)"
+coo_world_now="$(effective_world "$@")" || coo_world_now=
+[ "$coo_world_now" = "$coo_world." ] ||
+  die "not starting: the server's WORLD is not the same after $coo_dir was given to 1001:1001 as before (a .env file inside the world?)"
 
 # Last, as 1001:1001 itself: what the server needs before it can save. Whatever the reason this fails (a folder above
 # the world folder that 1001 may not search, a db.sqlite that is a link to a root-owned file elsewhere), a server
 # started now would run without saving: it is not started.
-{ try test -w "$dir" && try test -x "$dir"; } ||
-  die "1001:1001 cannot write or search $dir (can it reach it: is every folder above it searchable?); not starting"
+{ try test -w "$coo_dir" && try test -x "$coo_dir"; } ||
+  die "1001:1001 cannot write or search $coo_dir (can it reach it: is every folder above it searchable?); not starting"
 check_database "$@"
 
 exec su-exec 1001:1001 "$@"

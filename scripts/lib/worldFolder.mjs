@@ -74,7 +74,7 @@ export function resolveWorldFolder({ world, appRoot = APP_ROOT, fs = nodeFs }) {
     const bytes = fs.realpathSync.native(target, { encoding: 'buffer' })
     const text = bytes.toString('utf8')
     if (!Buffer.from(text, 'utf8').equals(bytes)) {
-      throw Object.assign(new Error(`a name in what ${target} resolves to is not valid UTF-8`), { code: 'NOT_UTF8' })
+      throw Object.assign(new Error(`a name in what ${target} resolves to is not valid UTF-8`), { code: 'ENOTUTF8' })
     }
     return text
   }
@@ -135,7 +135,7 @@ export function resolveWorldFolder({ world, appRoot = APP_ROOT, fs = nodeFs }) {
   try {
     real = realpath(existing)
   } catch (err) {
-    if (err?.code === 'NOT_UTF8') return refuse(joined, `${err.message}, and cannot be handed on unchanged as text`)
+    if (err?.code === 'ENOTUTF8') return refuse(joined, `${err.message}, and cannot be handed on unchanged as text`)
     return refuse(joined, `${existing} is a link that leads nowhere, or through one (${err?.code ?? err})`)
   }
   // (path.join took every `..` and `.` out; looked at again, since the names are put after a resolved path)
@@ -176,4 +176,50 @@ export function databaseKind(env) {
   const uri = env?.DB_URI
   const postgres = typeof uri === 'string' && (uri.startsWith('postgres://') || uri.startsWith('postgresql://'))
   return postgres ? 'postgres' : 'sqlite'
+}
+
+/**
+ * The settings the entrypoint hands to scripts/coo-world-folder.mjs for --world and --database, on standard input:
+ * what decides the server's WORLD and DB_URI. Those two; the variables dotenv-flow reads from the environment (its
+ * lib/env-options.js); and `hasOwnProperty`, a name dotenv-flow trips over (it calls `process.env.hasOwnProperty`,
+ * so an environment variable of that name changes what it does, for the server and so for the helper).
+ * scripts/coo-entrypoint.sh has the same list (`coo_settings`); test/entrypoint.test.js holds the three together.
+ */
+export const SETTING_NAMES = [
+  'WORLD',
+  'DB_URI',
+  'NODE_ENV',
+  'DEFAULT_NODE_ENV',
+  'DOTENV_FLOW_PATH',
+  'DOTENV_FLOW_PATTERN',
+  'DOTENV_FLOW_ENCODING',
+  'DOTENV_FLOW_PURGE_DOTENV',
+  'DOTENV_FLOW_DEBUG',
+  'DOTENV_FLOW_SILENT',
+  'hasOwnProperty',
+]
+
+/**
+ * The records of `text` (`NAME=value`, each ended by a NUL character) as [name, value] pairs. Throws for a record
+ * that is not of that form, for a name that is not one of SETTING_NAMES, and for a name given twice.
+ */
+export function parseSettings(text) {
+  if (text === '') return []
+  if (!text.endsWith('\0')) throw new Error('the settings on standard input do not end in a NUL character')
+  const pairs = []
+  for (const record of text.slice(0, -1).split('\0')) {
+    const at = record.indexOf('=')
+    const name = at === -1 ? record : record.slice(0, at)
+    if (at === -1 || !SETTING_NAMES.includes(name)) {
+      throw new Error(`the settings on standard input hold ${JSON.stringify(name)}, which is not one of them`)
+    }
+    if (pairs.some(([seen]) => seen === name)) throw new Error(`the settings on standard input hold ${name} twice`)
+    pairs.push([name, record.slice(at + 1)])
+  }
+  return pairs
+}
+
+/** Puts the settings of `text` (parseSettings) into `env`, the helper's own environment. */
+export function applySettings(env, text) {
+  for (const [name, value] of parseSettings(text)) env[name] = value
 }

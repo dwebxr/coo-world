@@ -28,14 +28,14 @@ export const LINK_TARGET = '/app/build'
 export const SETTINGS_PATH = '/settings'
 // The lines --model=nonroot looks for, as parts of a line. test/imageCheck.test.js holds each to its source.
 export const ENTRYPOINT_LINES = {
-  // scripts/coo-entrypoint.sh: say "entries given to 1001:1001 under $dir: ${#given}"
+  // scripts/coo-entrypoint.sh: say "entries given to 1001:1001 under $coo_dir: ${#coo_given}"
   given: '[entrypoint] entries given to 1001:1001 under ',
-  // scripts/coo-entrypoint.sh: say "entries given u+rw (files) or u+rwx (folders) under $dir: ${#modes}"
+  // scripts/coo-entrypoint.sh: say "entries given u+rw (files) or u+rwx (folders) under $coo_dir: ${#coo_modes}"
   modes: '[entrypoint] entries given u+rw (files) or u+rwx (folders) under ',
-  // scripts/coo-entrypoint.sh: say "started as uid $uid, not as root: nothing under $dir changes owner, …"
+  // scripts/coo-entrypoint.sh: say "started as uid $coo_uid, not as root: nothing under $coo_dir changes owner, …"
   notRoot: '[entrypoint] started as uid ',
-  // scripts/coo-entrypoint.sh (check_database): die "$who cannot read and write $db; not starting", with $who
-  // `uid $uid` for a container that was not started as root
+  // scripts/coo-entrypoint.sh (check_database): die "$coo_who cannot read and write $coo_db; not starting", with
+  // $coo_who `uid $coo_uid` for a container that was not started as root
   noDatabase: ' cannot read and write ',
   // scripts/coo-world-folder.mjs: `[entrypoint] refused: ${result.reason}`, the reason from scripts/lib/worldFolder.mjs:
   // `WORLD=${JSON.stringify(world)} resolves to ${folder}: ${why}`

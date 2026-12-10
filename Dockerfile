@@ -1,5 +1,5 @@
 # Build stage
-FROM node:22.23.5-alpine AS builder
+FROM node:22.24.0-alpine AS builder
 WORKDIR /app
 
 # Copy package.json and package-lock.json to leverage layer caching. `npm ci` installs exactly what the lock file
@@ -15,7 +15,7 @@ RUN npm run build
 RUN npm prune --omit=dev
 
 # Production stage
-FROM node:22.23.5-alpine AS production
+FROM node:22.24.0-alpine AS production
 WORKDIR /app
 
 # Add curl for healthcheck; the system Brotli it links must carry the CVE-2026-111497 fix, so the build fails

@@ -4,7 +4,7 @@ This repository is `dwebxr/coo-world`. Its code started as a fork of [Hyperfy](h
 
 ## Set up
 
-- Node.js 22.23.5 (`.nvmrc`; `engines` in `package.json` names the same version).
+- Node.js 22.24.0 (`.nvmrc`; `engines` in `package.json` names the same version).
 - Install the dependencies with `npm ci` (what CI runs) or `npm install`.
 - To run a world locally, follow the Quick Start in `README.md`.
 

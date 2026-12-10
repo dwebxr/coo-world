@@ -44,7 +44,7 @@ Added by this fork:
 
 ### Prerequisites
 
-- Node.js 22.23.5, the version in `.nvmrc` and in `engines` of `package.json` (via [nvm](https://github.com/nvm-sh/nvm) or direct install)
+- Node.js 22.24.0, the version in `.nvmrc` and in `engines` of `package.json` (via [nvm](https://github.com/nvm-sh/nvm) or direct install)
 
 ### Installation
 

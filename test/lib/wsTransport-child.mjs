@@ -17,7 +17,7 @@ import { loadRoute } from './wsRoute.mjs'
 // argv[2]: the case; argv[3]: the network the test built ({ url, env } of loadNetwork), whose evaluation this imports
 const name = process.argv[2]
 const bundle = await importNetwork(JSON.parse(process.argv[3]))
-assert.equal(createRequire(import.meta.url)('ws/package.json').version, '8.22.0')
+assert.equal(createRequire(import.meta.url)('ws/package.json').version, '8.23.2')
 const until = async (fn, timeout = 5000) => {
   const start = performance.now()
   while (!fn()) {

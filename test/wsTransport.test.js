@@ -3,7 +3,7 @@ import assert from 'node:assert/strict'
 import { loadNetwork } from './lib/network.mjs'
 import { runSupervised } from './lib/supervised.mjs'
 
-// Real TCP, real Fastify upgrade lifecycle and ws 8.22.0. Run outside restricted sandboxes if skipped.
+// Real TCP, real Fastify upgrade lifecycle and ws 8.23.2. Run outside restricted sandboxes if skipped.
 // The network each child runs is the real class (test/lib/network.mjs): built here once, imported by every child
 const net = await loadNetwork()
 after(() => net.destroy())

@@ -6,6 +6,7 @@
 import { spawn } from 'node:child_process'
 import fs from 'node:fs'
 import http from 'node:http'
+import net from 'node:net'
 import path from 'node:path'
 
 import { BUILD_ROOT, TIMEOUT_SCALE, arg, createResults, ensureOut, eq, ok, sleep, waitUntil } from './lib/common.mjs'
@@ -488,6 +489,46 @@ try {
     } finally {
       await context?.close().catch(() => {})
       await reporting.stop()
+    }
+  })
+
+  // The time limit on receiving a request (REQUEST_TIMEOUT_S, src/server/requestTimeout.js), in the built server: a
+  // short-lived server of its own with a limit of 1 s. A JSON body to a path without a route for POST, sent a byte at a
+  // time, is answered 408 and closed (Node checks every 5 s, so within about 6 s); a request that arrives at once is
+  // answered as usual.
+  await step('request time limit: a body still arriving at the limit is answered 408 and closed', async () => {
+    const limited = await startServer({
+      port: PORT + 2,
+      logPath: path.join(OUT, `extras-${ENGINE}-request-timeout-server.log`),
+      env: { REQUEST_TIMEOUT_S: '1' },
+    })
+    try {
+      ok(
+        limited.out.includes(
+          '[envs] a request must arrive within 1 s of its first byte, its headers within 1 s (REQUEST_TIMEOUT_S), less than the header limit plus UPLOAD_SLOT_TIMEOUT_S (180 s): an upload may meet this limit first'
+        ),
+        'the server says the limit at start-up'
+      )
+      const start = Date.now()
+      const socket = net.connect(limited.port, '127.0.0.1')
+      let text = ''
+      socket.on('data', data => (text += data.toString('latin1')))
+      socket.on('error', () => {})
+      const closed = new Promise(resolve => socket.on('close', () => resolve(Date.now() - start)))
+      socket.write('POST /health HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\nContent-Length: 100\r\n\r\n[')
+      const timer = setInterval(() => socket.destroyed || socket.write('1'), 200)
+      const after = await Promise.race([closed, sleep(15000 * TIMEOUT_SCALE).then(() => null)])
+      clearInterval(timer)
+      socket.destroy()
+      ok(after !== null, `the connection was closed: ${text}`)
+      ok(after >= 1000, `not before the limit (${after} ms)`)
+      ok(text.startsWith('HTTP/1.1 408 Request Timeout'), `a 408: ${text.slice(0, 80)}`)
+      ok(text.endsWith('{"error":"Request Timeout","message":"Client Timeout","statusCode":408}'), "Fastify's body")
+      const health = await fetch(`http://127.0.0.1:${limited.port}/health`)
+      eq(health.status, 200, 'a request that arrives at once is answered')
+      return `cut after ${after} ms`
+    } finally {
+      await limited.stop()
     }
   })
 

@@ -211,6 +211,13 @@ async function loadOnly() {
 async function probes(admin, watcher) {
   await step('A0 server-side fetch Brotli guard installed at boot', async () => {
     ok(server.out.includes('[fetch] brotli guard installed'), 'boot line present')
+    // and the default time limit on receiving a request, as the server says it (requestTimeout.js)
+    ok(
+      server.out.includes(
+        '[envs] a request must arrive within 180 s of its first byte, its headers within 60 s (REQUEST_TIMEOUT_S is not set: the header limit plus UPLOAD_SLOT_TIMEOUT_S)'
+      ),
+      'the default request time limit is said'
+    )
   })
 
   await step('A0b a server that cannot start ends with exit code 1, and does not stay up', async () => {
@@ -219,6 +226,15 @@ async function probes(admin, watcher) {
     ok(setting.out.includes('[envs] PUBLIC_MAX_UPLOAD_SIZE must be a positive number'), setting.out.slice(-400))
     ok(setting.out.includes('[server] start-up failed; exiting with code 1'), 'the exit is said')
     eq(setting.code, 1, 'exit code for a refused setting')
+    // the time limit on receiving a request (requestTimeout.js): a value that is not whole seconds is refused too
+    const timeout = await failedStart({ port: PORT + 7, env: { REQUEST_TIMEOUT_S: '1.5' } })
+    ok(
+      timeout.out.includes(
+        '[envs] REQUEST_TIMEOUT_S must be a whole number of seconds from 0 to 86400 (0 turns the limit off)'
+      ),
+      timeout.out.slice(-400)
+    )
+    eq(timeout.code, 1, 'exit code for a refused REQUEST_TIMEOUT_S')
     // a setting one of the world's systems refuses as it is made, after a timer of another was started: this is
     // the kind of failure that stayed up without listening
     const system = await failedStart({ port: PORT + 7, env: { AI_MAX_CONCURRENT: '0' } })

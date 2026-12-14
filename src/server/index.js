@@ -30,6 +30,7 @@ import { cspModeNote, pageRoutes, readCspModeEnv, readHstsEnv, securityHeaders }
 import { cspReportRoute } from './cspReports'
 import { walletOf } from './solana-gating'
 import { createUploadLimits, readUploadLimitsEnv } from './uploadLimits'
+import { readRequestTimeoutEnv, requestTimeoutNote, serverTimeoutOptions } from './requestTimeout'
 import { createConnectionLimits, keptPlacesNote, readConnectionLimitsEnv } from './connectionLimits'
 import { createWsRoute } from './wsRoute'
 import { assetRoutes, uploadRoutes } from './uploadRoutes'
@@ -83,6 +84,11 @@ if (!(maxUploadSize > 0)) {
   throw new Error('[envs] PUBLIC_MAX_UPLOAD_SIZE must be a positive number of megabytes')
 }
 const uploadLimitsConfig = readUploadLimitsEnv(process.env) // UPLOAD_*; throws on a bad value
+// REQUEST_TIMEOUT_S (requestTimeout.js): how long a request may take to arrive, by default the header limit plus the
+// upload's own deadline; a bad value stops here, and the limit is said
+const requestTimeoutConfig = readRequestTimeoutEnv(process.env, { slotTimeoutMs: uploadLimitsConfig.slotTimeoutMs })
+const requestTimeoutLine = requestTimeoutNote(requestTimeoutConfig)
+console[requestTimeoutLine.level](requestTimeoutLine.message)
 const connectionLimitsConfig = readConnectionLimitsEnv(process.env) // WS_CONNECT_*, WS_RESERVED_*; throws on a bad value
 // the places kept for ranked users (connectionLimits.js), as they are in effect for the admin mode, or why not
 const keptPlacesLine = keptPlacesNote(connectionLimitsConfig, adminMode(process.env))
@@ -139,7 +145,7 @@ for (const [name, max] of [
 // before its scripts start) the final save runs under a deadline
 const shutdown = installShutdown()
 
-const fastify = Fastify({ logger: { level: 'error' } })
+const fastify = Fastify({ logger: { level: 'error' }, ...serverTimeoutOptions(requestTimeoutConfig) })
 
 // create world folder if needed
 await startup.step(() => fs.ensureDir(worldDir))

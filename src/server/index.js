@@ -145,7 +145,7 @@ for (const [name, max] of [
 // before its scripts start) the final save runs under a deadline
 const shutdown = installShutdown()
 
-// bodyLimit: how much of a body to a path without a route is read (requestTimeout.js); the routes that take a body
+// bodyLimit: how much of a body to a path without a route is accepted (requestTimeout.js); the routes that take a body
 // set their own
 const fastify = Fastify({
   logger: { level: 'error' },

@@ -214,7 +214,7 @@ async function probes(admin, watcher) {
     // and the default time limit on receiving a request, as the server says it (requestTimeout.js)
     ok(
       server.out.includes(
-        '[envs] a request must arrive within 180 s of its first byte, its headers within 60 s (REQUEST_TIMEOUT_S is not set: the header limit plus UPLOAD_SLOT_TIMEOUT_S)'
+        '[envs] a request must arrive within 180 s of its first byte, its headers within 60 s (REQUEST_TIMEOUT_S is not set: 60 s plus UPLOAD_SLOT_TIMEOUT_S)'
       ),
       'the default request time limit is said'
     )

@@ -9,9 +9,10 @@
 //
 // - Server-wide: every route, and requests that have no route. The longest legitimate receipt is an upload, which
 //   has its own deadline once admitted (UPLOAD_SLOT_TIMEOUT_S, counted from onRequest, after the headers). So the
-//   default is the header limit plus the slot timeout: a request whose headers arrive within the header limit and
-//   whose upload body arrives within the slot timeout is not cut by this one. A route added later that receives for
-//   longer than an upload needs the limit raised.
+//   default is the header limit plus the slot timeout, up to MAX_S: below that cap, a request whose headers arrive
+//   within the header limit and whose upload body arrives within the slot timeout is not cut by this one. The cap, or
+//   a lower REQUEST_TIMEOUT_S, can make this limit act first. A route added later that receives for longer than an
+//   upload needs the limit raised.
 // - Not counted: the time a handler takes once the request has arrived, an idle keep-alive connection between
 //   requests, an upgraded connection (/ws), and the sending of a response.
 // - Node checks the limits every CHECK_INTERVAL_MS (its own default is 30 s), so a cut comes up to that much late,
@@ -21,9 +22,10 @@
 //   of a body to the header limit.
 // - It limits how long one request can stay unfinished, not how many there are nor what each holds: any number of
 //   connections can each hold a body up to its route's limit until they are cut, and begin again.
-// - The 408 is written to the connection whatever was written on it before (Fastify's handler does not look), and the
-//   connection is then destroyed: a client that pipelined a request behind an earlier one loses the answer to the
-//   earlier one too, whose handler still runs to its end.
+// - When a check finds a request still incomplete, Fastify attempts a raw 408 if the connection is still writable,
+//   whatever was written on it before (its handler does not look), even after a refusal, and then destroys the
+//   connection: a client that pipelined a request behind an earlier one can lose the answer to the earlier one, whose
+//   handler still runs to its end.
 
 export const HEADERS_TIMEOUT_MS = 60_000 // Node's default for the header phase, written out
 export const CHECK_INTERVAL_MS = 5_000
@@ -70,17 +72,24 @@ export function serverTimeoutOptions({ requestTimeoutMs }, { checkIntervalMs = C
   }
 }
 
-const seconds = ms => `${Number((ms / 1000).toFixed(3))} s`
+// to 12 significant digits: no float noise (1.1 * 1000), and a slot timeout under a millisecond is not shown as 0
+const seconds = ms => `${Number((ms / 1000).toPrecision(12))} s`
 
 // what index.js says at start-up about the limit: { level, message }
 export function requestTimeoutNote({ requestTimeoutMs, from, slotTimeoutMs, capped }) {
   const headersMs = serverTimeoutOptions({ requestTimeoutMs }).http.headersTimeout
   if (requestTimeoutMs === 0) {
+    const uploads =
+      slotTimeoutMs > 0
+        ? `except an admitted upload's (UPLOAD_SLOT_TIMEOUT_S: ${seconds(slotTimeoutMs)})`
+        : 'uploads included (UPLOAD_SLOT_TIMEOUT_S is 0)'
     return {
       level: 'warn',
-      message: `[envs] REQUEST_TIMEOUT_S is 0: a request's body may take any time to arrive (its headers: ${seconds(headersMs)})`,
+      message: `[envs] REQUEST_TIMEOUT_S is 0: a request's body may take any time to arrive, ${uploads}; its headers: ${seconds(headersMs)}`,
     }
   }
+  // the default margin, written as a number: the header limit in effect is lower when the request limit is
+  const margin = seconds(HEADERS_TIMEOUT_MS)
   const limit = `[envs] a request must arrive within ${seconds(requestTimeoutMs)} of its first byte, its headers within ${seconds(headersMs)}`
   if (from === 'fallback') {
     return {
@@ -92,11 +101,11 @@ export function requestTimeoutNote({ requestTimeoutMs, from, slotTimeoutMs, capp
     return capped
       ? {
           level: 'warn',
-          message: `${limit} (REQUEST_TIMEOUT_S is not set; UPLOAD_SLOT_TIMEOUT_S plus the header limit is above the ${MAX_S} s cap): an upload may meet this limit first`,
+          message: `${limit} (REQUEST_TIMEOUT_S is not set; ${margin} plus UPLOAD_SLOT_TIMEOUT_S is above the ${MAX_S} s cap): an upload may meet this limit first`,
         }
       : {
           level: 'log',
-          message: `${limit} (REQUEST_TIMEOUT_S is not set: the header limit plus UPLOAD_SLOT_TIMEOUT_S)`,
+          message: `${limit} (REQUEST_TIMEOUT_S is not set: ${margin} plus UPLOAD_SLOT_TIMEOUT_S)`,
         }
   }
   if (!(slotTimeoutMs > 0)) {
@@ -108,7 +117,7 @@ export function requestTimeoutNote({ requestTimeoutMs, from, slotTimeoutMs, capp
   if (requestTimeoutMs < slotTimeoutMs + HEADERS_TIMEOUT_MS) {
     return {
       level: 'warn',
-      message: `${limit} (REQUEST_TIMEOUT_S), less than the header limit plus UPLOAD_SLOT_TIMEOUT_S (${seconds(slotTimeoutMs + HEADERS_TIMEOUT_MS)}): an upload may meet this limit first`,
+      message: `${limit} (REQUEST_TIMEOUT_S), less than ${margin} plus UPLOAD_SLOT_TIMEOUT_S (${seconds(slotTimeoutMs + HEADERS_TIMEOUT_MS)}): an upload may meet this limit first`,
     }
   }
   return { level: 'log', message: `${limit} (REQUEST_TIMEOUT_S)` }

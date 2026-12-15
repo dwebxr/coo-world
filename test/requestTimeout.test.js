@@ -129,7 +129,7 @@ test('notes: what the server says at start-up, and when it warns', () => {
   assert.deepEqual(note({}, 120_000), {
     level: 'log',
     message:
-      '[envs] a request must arrive within 180 s of its first byte, its headers within 60 s (REQUEST_TIMEOUT_S is not set: the header limit plus UPLOAD_SLOT_TIMEOUT_S)',
+      '[envs] a request must arrive within 180 s of its first byte, its headers within 60 s (REQUEST_TIMEOUT_S is not set: 60 s plus UPLOAD_SLOT_TIMEOUT_S)',
   })
   assert.deepEqual(note({}, 0), {
     level: 'warn',
@@ -139,21 +139,27 @@ test('notes: what the server says at start-up, and when it warns', () => {
   assert.deepEqual(note({}, 1e12), {
     level: 'warn',
     message:
-      '[envs] a request must arrive within 86400 s of its first byte, its headers within 60 s (REQUEST_TIMEOUT_S is not set; UPLOAD_SLOT_TIMEOUT_S plus the header limit is above the 86400 s cap): an upload may meet this limit first',
+      '[envs] a request must arrive within 86400 s of its first byte, its headers within 60 s (REQUEST_TIMEOUT_S is not set; 60 s plus UPLOAD_SLOT_TIMEOUT_S is above the 86400 s cap): an upload may meet this limit first',
   })
   assert.deepEqual(note({}, 1500), {
     level: 'log',
     message:
-      '[envs] a request must arrive within 61.5 s of its first byte, its headers within 60 s (REQUEST_TIMEOUT_S is not set: the header limit plus UPLOAD_SLOT_TIMEOUT_S)',
+      '[envs] a request must arrive within 61.5 s of its first byte, its headers within 60 s (REQUEST_TIMEOUT_S is not set: 60 s plus UPLOAD_SLOT_TIMEOUT_S)',
   })
   assert.deepEqual(note({ REQUEST_TIMEOUT_S: '0' }, 120_000), {
     level: 'warn',
-    message: "[envs] REQUEST_TIMEOUT_S is 0: a request's body may take any time to arrive (its headers: 60 s)",
+    message:
+      "[envs] REQUEST_TIMEOUT_S is 0: a request's body may take any time to arrive, except an admitted upload's (UPLOAD_SLOT_TIMEOUT_S: 120 s); its headers: 60 s",
+  })
+  assert.deepEqual(note({ REQUEST_TIMEOUT_S: '0' }, 0), {
+    level: 'warn',
+    message:
+      "[envs] REQUEST_TIMEOUT_S is 0: a request's body may take any time to arrive, uploads included (UPLOAD_SLOT_TIMEOUT_S is 0); its headers: 60 s",
   })
   assert.deepEqual(note({ REQUEST_TIMEOUT_S: '30' }, 120_000), {
     level: 'warn',
     message:
-      '[envs] a request must arrive within 30 s of its first byte, its headers within 30 s (REQUEST_TIMEOUT_S), less than the header limit plus UPLOAD_SLOT_TIMEOUT_S (180 s): an upload may meet this limit first',
+      '[envs] a request must arrive within 30 s of its first byte, its headers within 30 s (REQUEST_TIMEOUT_S), less than 60 s plus UPLOAD_SLOT_TIMEOUT_S (180 s): an upload may meet this limit first',
   })
   assert.equal(note({ REQUEST_TIMEOUT_S: '179' }, 120_000).level, 'warn')
   assert.deepEqual(note({ REQUEST_TIMEOUT_S: '180' }, 120_000), {
@@ -165,6 +171,10 @@ test('notes: what the server says at start-up, and when it warns', () => {
     message:
       '[envs] a request must arrive within 600 s of its first byte, its headers within 60 s (REQUEST_TIMEOUT_S; UPLOAD_SLOT_TIMEOUT_S is 0: uploads are held to it as well)',
   })
+  // UPLOAD_SLOT_TIMEOUT_S may have a fraction: one under a millisecond is still named, and no float noise shows
+  assert.match(note({ REQUEST_TIMEOUT_S: '0' }, 0.4).message, /\(UPLOAD_SLOT_TIMEOUT_S: 0\.0004 s\)/)
+  assert.match(note({}, 1.1 * 1000).message, /within 61\.1 s of its first byte/)
+  assert.match(note({ REQUEST_TIMEOUT_S: '0' }, 0.0021 * 1000).message, /\(UPLOAD_SLOT_TIMEOUT_S: 0\.0021 s\)/)
 })
 
 test('index.js: reads the setting with the slot timeout, says it, and builds the one Fastify server with it', () => {
@@ -204,10 +214,11 @@ function rawClient(port) {
   const start = performance.now()
   const socket = net.connect(port, '127.0.0.1')
   clients.add(socket)
-  const client = { socket, start, text: '', firstAt: null, closedAt: null }
+  const client = { socket, start, text: '', firstAt: null, at408: null, closedAt: null, trickled: 0 }
   socket.on('data', data => {
     client.firstAt ??= performance.now() - start
     client.text += data.toString('latin1')
+    if (client.at408 === null && client.text.includes('HTTP/1.1 408 ')) client.at408 = performance.now() - start
   })
   socket.on('error', () => {})
   client.closed = new Promise(resolve =>
@@ -216,21 +227,47 @@ function rawClient(port) {
       resolve()
     })
   )
-  // a byte every 100 ms, while the connection is open
+  // a byte every 100 ms, while the connection is open; returns a stop
   client.trickle = (byte = '1') => {
-    const timer = setInterval(() => (socket.destroyed ? clearInterval(timer) : socket.write(byte)), 100)
+    const timer = setInterval(() => {
+      if (socket.destroyed) return clearInterval(timer)
+      socket.write(byte)
+      client.trickled += byte.length
+    }, 100)
     socket.on('close', () => clearInterval(timer))
+    return () => clearInterval(timer)
   }
   return client
 }
-const within = (client, ms = 3000) =>
-  Promise.race([
-    client.closed,
-    sleep(ms).then(() => {
+// waits for the connection to close, at most `ms`: past that it is destroyed and the test fails
+const within = async (client, ms = 3000) => {
+  let timer
+  const late = new Promise((resolve, reject) => {
+    timer = setTimeout(() => {
       client.socket.destroy()
-      assert.fail(`still open after ${ms} ms: ${client.text}`)
-    }),
-  ])
+      reject(new Error(`still open after ${ms} ms: ${client.text}`))
+    }, ms)
+  })
+  try {
+    await Promise.race([client.closed, late])
+  } finally {
+    clearTimeout(timer)
+  }
+}
+// the next `event` of `emitter`, at most `ms`: an 'error' or a 'close' first, or nothing in time, fails
+const next = (emitter, event, ms = 3000) =>
+  new Promise((resolve, reject) => {
+    const settle = (fn, value) => {
+      clearTimeout(timer)
+      emitter.off(event, onEvent).off('error', onError).off('close', onClose)
+      fn(value)
+    }
+    const onEvent = (...args) => settle(resolve, args)
+    const onError = error => settle(reject, error)
+    const onClose = () => settle(reject, new Error(`closed before ${event}`))
+    const timer = setTimeout(() => settle(reject, new Error(`no ${event} within ${ms} ms`)), ms)
+    emitter.once(event, onEvent).once('error', onError).once('close', onClose)
+  })
 // a server of a test's own: its connections are closed with it, open or not
 const closeServer = async server => {
   server.server.closeAllConnections()
@@ -271,7 +308,8 @@ const POST_HEAD = (url, length, type = 'application/json') =>
 let token
 let app
 let limits
-let slowDone = 0
+// /held answers when the test calls held.release()
+const held = { started: 0, done: 0, release: null }
 const errors = []
 const consoleError = console.error
 
@@ -287,8 +325,13 @@ before(async () => {
   app.get('/ping', async () => 'pong')
   app.post('/slow', async () => {
     await sleep(1300)
-    slowDone++
     return 'late'
+  })
+  app.post('/held', async () => {
+    held.started++
+    await new Promise(resolve => (held.release = resolve))
+    held.done++
+    return 'held'
   })
   app.get('/ws', { websocket: true }, socket => socket.on('message', message => socket.send(`echo:${message}`)))
   app.setErrorHandler(errorHandler)
@@ -296,6 +339,7 @@ before(async () => {
 })
 after(async () => {
   console.error = consoleError
+  held.release?.()
   for (const socket of clients) socket.destroy()
   await closeServer(app)
 })
@@ -329,8 +373,7 @@ test('cut: a request not fully received at the limit gets a 408 and is closed, w
     const client = clients[name]
     assert.deepEqual(statuses(client.text), expected, `${name}: ${client.text}`)
     assert.ok(client.text.endsWith(TIMEOUT_408), `${name}: Fastify's 408 body last`)
-    const cutAt = expected.length > 1 ? client.closedAt : client.firstAt
-    assert.ok(cutAt >= LIMIT - 10, `${name}: not before the limit (${cutAt.toFixed(0)} ms)`)
+    assert.ok(client.at408 >= LIMIT - 10, `${name}: not before the limit (${client.at408.toFixed(0)} ms)`)
     assert.ok(client.closedAt < 3000, `${name}: closed (${client.closedAt.toFixed(0)} ms)`)
   }
   // the server side settles in its own time: the slot comes back, and the root handler writes its line for a body
@@ -351,35 +394,44 @@ test('not cut: handler time, keep-alive idle time and a WebSocket do not count',
   idle.socket.write('GET /ping HTTP/1.1\r\nHost: x\r\n\r\n')
   // a WebSocket, still echoing after more than twice the limit
   const ws = new WebSocket(`ws://127.0.0.1:${port}/ws`)
-  await new Promise((resolve, reject) => ws.once('open', resolve).once('error', reject))
-  await sleep(1300)
-  idle.socket.write('GET /ping HTTP/1.1\r\nHost: x\r\n\r\n')
-  assert.ok(await waitFor(() => statuses(idle.text).length === 2), idle.text)
-  assert.deepEqual(statuses(idle.text), [200, 200])
-  assert.equal(idle.closedAt, null, 'the idle connection is still open')
-  assert.ok(await waitFor(() => statuses(slow.text).length === 1), slow.text)
-  assert.deepEqual(statuses(slow.text), [200])
-  assert.ok(slow.text.endsWith('late'))
-  assert.equal(slow.closedAt, null)
-  ws.send('x')
-  const [echo] = await new Promise(resolve => ws.once('message', (...args) => resolve(args)))
-  assert.equal(String(echo), 'echo:x')
-  assert.equal(ws.readyState, WebSocket.OPEN)
-  ws.terminate()
-  slow.socket.destroy()
-  idle.socket.destroy()
+  ws.on('error', () => {})
+  try {
+    await next(ws, 'open')
+    await sleep(1300)
+    idle.socket.write('GET /ping HTTP/1.1\r\nHost: x\r\n\r\n')
+    assert.ok(await waitFor(() => statuses(idle.text).length === 2), idle.text)
+    assert.deepEqual(statuses(idle.text), [200, 200])
+    assert.equal(idle.closedAt, null, 'the idle connection is still open')
+    assert.ok(await waitFor(() => slow.text.endsWith('late')), slow.text)
+    assert.deepEqual(statuses(slow.text), [200])
+    assert.ok(slow.text.endsWith('late'))
+    assert.equal(slow.closedAt, null)
+    assert.equal(ws.readyState, WebSocket.OPEN, 'the WebSocket is still open')
+    ws.send('x')
+    const [echo] = await next(ws, 'message')
+    assert.equal(String(echo), 'echo:x')
+  } finally {
+    ws.terminate()
+    slow.socket.destroy()
+    idle.socket.destroy()
+  }
 })
 
 test('pipelined: a cut destroys the connection, and an earlier request on it loses its answer but still runs', async () => {
   const port = app.server.address().port
-  const before = slowDone
+  const { started, done } = held
   const client = rawClient(port)
-  client.socket.write(POST_HEAD('/slow', 2) + '{}' + POST_HEAD('/health', 100) + '[')
+  client.socket.write(POST_HEAD('/held', 2) + '{}' + POST_HEAD('/health', 100) + '[')
   client.trickle()
   await within(client)
+  // cut while the earlier request's handler is still waiting: its answer is not there
+  assert.equal(held.started, started + 1, 'the earlier handler started')
+  assert.equal(held.done, done, 'and was still waiting at the cut')
   assert.deepEqual(statuses(client.text), [408], client.text)
-  assert.ok(client.firstAt >= LIMIT - 10 && client.firstAt < 1300, `cut at ${client.firstAt.toFixed(0)} ms`)
-  assert.ok(await waitFor(() => slowDone === before + 1), 'the earlier handler ran to its end')
+  assert.ok(client.text.endsWith(TIMEOUT_408))
+  assert.ok(client.at408 >= LIMIT - 10, `cut at ${client.at408.toFixed(0)} ms`)
+  held.release()
+  assert.ok(await waitFor(() => held.done === done + 1), 'the earlier handler runs to its end')
 })
 
 test('slot timer first: an admitted upload with a shorter slot timeout is cut by it, without an answer', async () => {
@@ -394,6 +446,8 @@ test('slot timer first: an admitted upload with a shorter slot timeout is cut by
     const client = rawClient(server.server.address().port)
     client.socket.write(UPLOAD_HEAD(token, 1000))
     client.trickle()
+    // admitted: the slot is held (for the 200 ms of the slot timeout)
+    assert.ok(await waitFor(() => slotLimits.stats().active === 1), 'admitted')
     await within(client)
     assert.equal(client.text, '', 'closed without an answer')
     assert.ok(client.closedAt >= 190, `${client.closedAt.toFixed(0)} ms`)
@@ -413,10 +467,16 @@ test('off: with 0, a trickled body is still being received after twice the limit
   try {
     const client = rawClient(server.server.address().port)
     client.socket.write(POST_HEAD('/x', 100) + '[')
-    client.trickle()
+    const stop = client.trickle(' ')
     await sleep(2 * LIMIT)
+    stop()
     assert.equal(client.closedAt, null)
     assert.equal(client.text, '')
+    // and the body, completed, is answered
+    client.socket.write(' '.repeat(100 - 2 - client.trickled) + ']')
+    assert.ok(await waitFor(() => client.text.endsWith('ok')), client.text)
+    assert.deepEqual(statuses(client.text), [200])
+    assert.ok(client.text.endsWith('ok'))
     client.socket.destroy()
   } finally {
     await closeServer(server)
@@ -443,9 +503,13 @@ test("Node's rule: the header phase gets the smaller limit, the whole request th
       body.socket.write(POST_HEAD('/x', 100) + '[')
       body.trickle()
       await Promise.all([within(headers), within(body)])
-      return { headers: headers.firstAt, body: body.firstAt }
+      for (const client of [headers, body]) {
+        assert.deepEqual(statuses(client.text), [408], client.text)
+        assert.ok(client.text.endsWith(TIMEOUT_408))
+      }
+      return { headers: headers.at408, body: body.at408 }
     } finally {
-      await server.close()
+      await closeServer(server)
     }
   }
   const ordered = await run(900, 300)

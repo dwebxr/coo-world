@@ -8,9 +8,10 @@ import fs from 'node:fs'
 import http from 'node:http'
 import net from 'node:net'
 import path from 'node:path'
+import { performance } from 'node:perf_hooks'
 
 import { BUILD_ROOT, TIMEOUT_SCALE, arg, createResults, ensureOut, eq, ok, sleep, waitUntil } from './lib/common.mjs'
-import { startServer, worldAssetsDir } from './lib/server.mjs'
+import { startServer, within, worldAssetsDir } from './lib/server.mjs'
 import {
   REPORTED_INLINE,
   becomeAdmin,
@@ -505,19 +506,19 @@ try {
     try {
       ok(
         limited.out.includes(
-          '[envs] a request must arrive within 1 s of its first byte, its headers within 1 s (REQUEST_TIMEOUT_S), less than the header limit plus UPLOAD_SLOT_TIMEOUT_S (180 s): an upload may meet this limit first'
+          '[envs] a request must arrive within 1 s of its first byte, its headers within 1 s (REQUEST_TIMEOUT_S), less than 60 s plus UPLOAD_SLOT_TIMEOUT_S (180 s): an upload may meet this limit first'
         ),
         'the server says the limit at start-up'
       )
-      const start = Date.now()
+      const start = performance.now()
       const socket = net.connect(limited.port, '127.0.0.1')
       let text = ''
       socket.on('data', data => (text += data.toString('latin1')))
       socket.on('error', () => {})
-      const closed = new Promise(resolve => socket.on('close', () => resolve(Date.now() - start)))
+      const closed = new Promise(resolve => socket.on('close', () => resolve(Math.round(performance.now() - start))))
       socket.write('POST /health HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\nContent-Length: 100\r\n\r\n[')
       const timer = setInterval(() => socket.destroyed || socket.write('1'), 200)
-      const after = await Promise.race([closed, sleep(15000 * TIMEOUT_SCALE).then(() => null)])
+      const after = (await within(closed, 10000 * TIMEOUT_SCALE)) ? await closed : null
       clearInterval(timer)
       socket.destroy()
       ok(after !== null, `the connection was closed: ${text}`)

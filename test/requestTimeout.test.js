@@ -499,12 +499,18 @@ test('root body limit: 16 KiB for a body to a path without a route; a longer one
   at.socket.write('GET /ping HTTP/1.1\r\nHost: x\r\n\r\n')
   assert.ok(await waitFor(() => statuses(at.text).length === 2), at.text)
   assert.deepEqual(statuses(at.text), [404, 200])
+  // malformed, of exactly 16 KiB: the parser's 400, so it was read in full (an unread body would get the 404)
+  const malformed = rawClient(port)
+  malformed.socket.write(POST_HEAD('/health', ROOT_BODY_LIMIT) + '{' + ' '.repeat(ROOT_BODY_LIMIT - 1))
+  await within(malformed)
+  assert.deepEqual(statuses(malformed.text), [400], malformed.text)
   // one byte more, declared: refused before it is read (only the headers are sent), and closed without a 408
   const declared = rawClient(port)
   declared.socket.write(POST_HEAD('/health', ROOT_BODY_LIMIT + 1))
   await within(declared)
   assert.deepEqual(statuses(declared.text), [413], declared.text)
   assert.match(declared.text, /^connection: close/im)
+  assert.ok(await waitFor(() => errors.includes('[http] 413 POST /health')), errors.join(' | '))
   // chunked, growing past the limit: refused and closed when it does
   const chunked = rawClient(port)
   const kib = ' '.repeat(1024)
@@ -515,6 +521,7 @@ test('root body limit: 16 KiB for a body to a path without a route; a longer one
   )
   await within(chunked)
   assert.deepEqual(statuses(chunked.text), [413], chunked.text)
+  assert.match(chunked.text, /^connection: close/im)
   at.socket.destroy()
 })
 

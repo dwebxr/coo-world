@@ -208,17 +208,23 @@ const sleep = ms => new Promise(resolve => setTimeout(resolve, ms))
 
 // a raw client: what it received (as text), when the first byte came and when the connection ended, counted from
 // `start`, which is taken before the connection is opened. Every one is destroyed at the end (`after`), so a test
-// that fails with connections open ends instead of holding its server's close
+// that fails with connections open ends instead of holding its server's close. `maxText`: how much of what it
+// receives is kept as text; the 408 is looked for in all of it, a chunk at a time
 const clients = new Set()
-function rawClient(port) {
+function rawClient(port, maxText = Infinity) {
   const start = performance.now()
   const socket = net.connect(port, '127.0.0.1')
   clients.add(socket)
   const client = { socket, start, text: '', firstAt: null, at408: null, closedAt: null, trickled: 0 }
+  const marker = 'HTTP/1.1 408 '
+  let tail = '' // the end of what came before, for a status line split across two chunks
   socket.on('data', data => {
     client.firstAt ??= performance.now() - start
-    client.text += data.toString('latin1')
-    if (client.at408 === null && client.text.includes('HTTP/1.1 408 ')) client.at408 = performance.now() - start
+    const chunk = data.toString('latin1')
+    if (client.text.length < maxText) client.text += chunk.slice(0, maxText - client.text.length)
+    const scan = tail + chunk
+    if (client.at408 === null && scan.includes(marker)) client.at408 = performance.now() - start
+    tail = scan.slice(1 - marker.length)
   })
   socket.on('error', () => {})
   client.closed = new Promise(resolve =>
@@ -422,19 +428,24 @@ test('not cut: handler time, keep-alive idle time and a WebSocket do not count',
 
 test('not cut: the sending of a response, to a client that stops reading for more than twice the limit', async () => {
   const port = app.server.address().port
-  const client = rawClient(port)
+  const client = rawClient(port, 1024)
   client.socket.pause()
+  const sending = next(app.server, 'request')
   client.socket.write('GET /big HTTP/1.1\r\nHost: x\r\n\r\n')
+  const [, response] = await sending
+  assert.ok(await waitFor(() => response.headersSent), 'the answer has begun')
   await sleep(2.5 * LIMIT)
+  // the server is still sending (the client does not read, and the socket buffers hold less than the answer)
+  assert.equal(response.writableFinished, false, 'still sending')
   assert.equal(client.closedAt, null, 'still open while the client does not read')
   client.socket.resume()
   const received = () => {
     const end = client.text.indexOf('\r\n\r\n')
-    return end < 0 ? 0 : client.text.length - end - 4
+    return end < 0 ? 0 : client.socket.bytesRead - end - 4
   }
   assert.ok(await waitFor(() => received() === BIG.length, 5000), `${received()} of ${BIG.length} bytes`)
-  assert.deepEqual(statuses(client.text.slice(0, 200)), [200])
-  assert.ok(!client.text.includes('HTTP/1.1 408 '))
+  assert.deepEqual(statuses(client.text), [200])
+  assert.equal(client.at408, null)
   assert.equal(client.closedAt, null)
   client.socket.destroy()
 })

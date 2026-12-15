@@ -20,6 +20,7 @@ const {
   FALLBACK_MS,
   HEADERS_TIMEOUT_MS,
   MAX_S,
+  ROOT_BODY_LIMIT,
   readRequestTimeoutEnv,
   requestTimeoutNote,
   serverTimeoutOptions,
@@ -159,7 +160,7 @@ test('notes: what the server says at start-up, and when it warns', () => {
   assert.deepEqual(note({ REQUEST_TIMEOUT_S: '30' }, 120_000), {
     level: 'warn',
     message:
-      '[envs] a request must arrive within 30 s of its first byte, its headers within 30 s (REQUEST_TIMEOUT_S), less than 60 s plus UPLOAD_SLOT_TIMEOUT_S (180 s): an upload may meet this limit first',
+      '[envs] a request must arrive within 30 s of its first byte, its headers within 30 s (REQUEST_TIMEOUT_S), less than 60 s plus UPLOAD_SLOT_TIMEOUT_S (180 s together): an upload may meet this limit first',
   })
   assert.equal(note({ REQUEST_TIMEOUT_S: '179' }, 120_000).level, 'warn')
   assert.deepEqual(note({ REQUEST_TIMEOUT_S: '180' }, 120_000), {
@@ -194,10 +195,15 @@ test('index.js: reads the setting with the slot timeout, says it, and builds the
   // at the top level: a start-up with a bad value stops before the world exists
   assert.match(source, /^const requestTimeoutConfig = /m)
   assert.equal(source.match(/\bFastify\(/g).length, 1, 'one server')
-  assert.match(
-    source,
-    /^const fastify = Fastify\(\{ logger: \{ level: 'error' \}, \.\.\.serverTimeoutOptions\(requestTimeoutConfig\) \}\)$/m
+  // the root body limit and the time limits, on the one server
+  assert.ok(
+    source
+      .replace(/\s+/g, ' ')
+      .includes(
+        "const fastify = Fastify({ logger: { level: 'error' }, bodyLimit: ROOT_BODY_LIMIT, ...serverTimeoutOptions(requestTimeoutConfig), })"
+      )
   )
+  assert.match(source, /^import \{[^}]*\bROOT_BODY_LIMIT\b[^}]*\} from '\.\/requestTimeout'$/m)
 })
 
 // --- on loopback ---
@@ -325,7 +331,11 @@ before(async () => {
   token = await createJWT({ userId: 'builder' })
   console.error = (...args) => errors.push(args.join(' '))
   limits = createUploadLimits(readUploadLimitsEnv({}))
-  app = Fastify({ logger: false, ...serverTimeoutOptions({ requestTimeoutMs: LIMIT }, { checkIntervalMs: CHECK }) })
+  app = Fastify({
+    logger: false,
+    bodyLimit: ROOT_BODY_LIMIT,
+    ...serverTimeoutOptions({ requestTimeoutMs: LIMIT }, { checkIntervalMs: CHECK }),
+  })
   await app.register(websocket)
   app.register(cspReportRoute, {})
   app.register(uploadRoutes, { ...uploadOptions(limits), slotTimeoutMs: 0 })
@@ -465,6 +475,59 @@ test('pipelined: a cut destroys the connection, and an earlier request on it los
   assert.ok(client.at408 >= LIMIT, `cut at ${client.at408.toFixed(0)} ms`)
   held.release()
   assert.ok(await waitFor(() => held.done === done + 1), 'the earlier handler runs to its end')
+})
+
+test('root body limit: 16 KiB for a body to a path without a route; a longer one is refused and its connection closed', async () => {
+  assert.equal(ROOT_BODY_LIMIT, 16 * 1024)
+  const port = app.server.address().port
+  // valid JSON of exactly `length` bytes
+  const json = length => '[' + ' '.repeat(length - 3) + '1]'
+  // at the limit: read, then the 404; the connection is kept
+  const at = rawClient(port)
+  at.socket.write(POST_HEAD('/health', ROOT_BODY_LIMIT) + json(ROOT_BODY_LIMIT))
+  assert.ok(await waitFor(() => statuses(at.text).length === 1), at.text)
+  assert.deepEqual(statuses(at.text), [404])
+  assert.ok(!/^connection: close/im.test(at.text), at.text)
+  // one byte more, declared: refused before it is read (only the headers are sent), and closed without a 408
+  const declared = rawClient(port)
+  declared.socket.write(POST_HEAD('/health', ROOT_BODY_LIMIT + 1))
+  await within(declared)
+  assert.deepEqual(statuses(declared.text), [413], declared.text)
+  assert.match(declared.text, /^connection: close/im)
+  // chunked, growing past the limit: refused and closed when it does
+  const chunked = rawClient(port)
+  const kib = ' '.repeat(1024)
+  chunked.socket.write(
+    'POST /health HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\n\r\n' +
+      '1\r\n[\r\n' +
+      `400\r\n${kib}\r\n`.repeat(17)
+  )
+  await within(chunked)
+  assert.deepEqual(statuses(chunked.text), [413], chunked.text)
+  at.socket.destroy()
+})
+
+test('root body limit: an upload larger than it is taken, by its own parser limit', async () => {
+  const data = Buffer.concat([
+    Buffer.from('glTF', 'latin1'),
+    Buffer.from([2, 0, 0, 0]),
+    Buffer.alloc(4 * ROOT_BODY_LIMIT),
+  ])
+  const boundary = 'rootbodylimit'
+  const payload = Buffer.concat([
+    Buffer.from(
+      `--${boundary}\r\nContent-Disposition: form-data; name="file"; filename="model.glb"\r\nContent-Type: application/octet-stream\r\n\r\n`
+    ),
+    data,
+    Buffer.from(`\r\n--${boundary}--\r\n`),
+  ])
+  const response = await fetch(`http://127.0.0.1:${app.server.address().port}/api/upload`, {
+    method: 'POST',
+    headers: { authorization: `Bearer ${token}`, 'content-type': `multipart/form-data; boundary=${boundary}` },
+    body: payload,
+  })
+  assert.equal(response.status, 200, await response.text())
+  assert.ok(payload.length > ROOT_BODY_LIMIT)
 })
 
 test('slot timer first: an admitted upload with a shorter slot timeout is cut by it, without an answer', async () => {

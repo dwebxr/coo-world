@@ -506,7 +506,7 @@ try {
     try {
       ok(
         limited.out.includes(
-          '[envs] a request must arrive within 1 s of its first byte, its headers within 1 s (REQUEST_TIMEOUT_S), less than 60 s plus UPLOAD_SLOT_TIMEOUT_S (180 s): an upload may meet this limit first'
+          '[envs] a request must arrive within 1 s of its first byte, its headers within 1 s (REQUEST_TIMEOUT_S), less than 60 s plus UPLOAD_SLOT_TIMEOUT_S (180 s together): an upload may meet this limit first'
         ),
         'the server says the limit at start-up'
       )

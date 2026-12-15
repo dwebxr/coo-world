@@ -30,7 +30,7 @@ import { cspModeNote, pageRoutes, readCspModeEnv, readHstsEnv, securityHeaders }
 import { cspReportRoute } from './cspReports'
 import { walletOf } from './solana-gating'
 import { createUploadLimits, readUploadLimitsEnv } from './uploadLimits'
-import { readRequestTimeoutEnv, requestTimeoutNote, serverTimeoutOptions } from './requestTimeout'
+import { ROOT_BODY_LIMIT, readRequestTimeoutEnv, requestTimeoutNote, serverTimeoutOptions } from './requestTimeout'
 import { createConnectionLimits, keptPlacesNote, readConnectionLimitsEnv } from './connectionLimits'
 import { createWsRoute } from './wsRoute'
 import { assetRoutes, uploadRoutes } from './uploadRoutes'
@@ -145,7 +145,13 @@ for (const [name, max] of [
 // before its scripts start) the final save runs under a deadline
 const shutdown = installShutdown()
 
-const fastify = Fastify({ logger: { level: 'error' }, ...serverTimeoutOptions(requestTimeoutConfig) })
+// bodyLimit: what a body to a path without a route may hold (requestTimeout.js); the routes that take a body set
+// their own
+const fastify = Fastify({
+  logger: { level: 'error' },
+  bodyLimit: ROOT_BODY_LIMIT,
+  ...serverTimeoutOptions(requestTimeoutConfig),
+})
 
 // create world folder if needed
 await startup.step(() => fs.ensureDir(worldDir))

@@ -3,9 +3,10 @@
 // The limit is Node's `server.requestTimeout`, which Fastify sets to 0 (none) unless it is given one. Without it a
 // request whose headers have arrived can send the rest of its body as slowly as it likes, and the server holds what
 // it has read of that body for as long: on the 404 path that is up to the default bodyLimit (1 MiB) without any
-// check, on /csp-report 8 KiB, on /api/upload the upload cap for an admitted session; a body the server stopped
-// reading after answering (a refusal in onRequest) is read and dropped for as long. With a limit, Node cuts such a
-// request: Fastify's default clientError handler attempts a raw `408 Request Timeout` and destroys the connection.
+// check, on /csp-report 8 KiB; an admitted upload (up to the upload cap) is held until its own deadline, or for as
+// long when UPLOAD_SLOT_TIMEOUT_S is 0; a body left unread after an answer (a refusal in onRequest) is read and
+// dropped by Node for as long. With a limit, Node cuts such a request: Fastify's default clientError handler
+// attempts a raw `408 Request Timeout` and destroys the connection.
 //
 // - Server-wide: every route, and requests that have no route. The longest legitimate receipt is an upload, which
 //   has its own deadline once admitted (UPLOAD_SLOT_TIMEOUT_S, counted from onRequest, after the headers). So the
@@ -31,7 +32,8 @@ export const HEADERS_TIMEOUT_MS = 60_000 // Node's default for the header phase,
 export const CHECK_INTERVAL_MS = 5_000
 // with the upload deadline off (UPLOAD_SLOT_TIMEOUT_S=0): the default slot timeout (120 s) plus the header limit
 export const FALLBACK_MS = 180_000
-// an operator's limit, also against milliseconds typed for seconds; the derived value is held to it as well
+// an operator's limit; it also refuses a value typed in milliseconds when that is above 86400 (180000 for 180 s, not
+// 60000 for 60 s); the derived value is held to it as well
 export const MAX_S = 86_400
 
 const ERROR = `[envs] REQUEST_TIMEOUT_S must be a whole number of seconds from 0 to ${MAX_S} (0 turns the limit off)`

@@ -308,6 +308,8 @@ const POST_HEAD = (url, length, type = 'application/json') =>
 let token
 let app
 let limits
+// more than the socket buffers hold, so the server is still sending while a client does not read
+const BIG = Buffer.alloc(32 * 1024 * 1024, 0x61)
 // /held answers when the test calls held.release()
 const held = { started: 0, done: 0, release: null }
 const errors = []
@@ -327,6 +329,7 @@ before(async () => {
     await sleep(1300)
     return 'late'
   })
+  app.get('/big', async (req, reply) => reply.type('application/octet-stream').send(BIG))
   app.post('/held', async () => {
     held.started++
     await new Promise(resolve => (held.release = resolve))
@@ -373,7 +376,7 @@ test('cut: a request not fully received at the limit gets a 408 and is closed, w
     const client = clients[name]
     assert.deepEqual(statuses(client.text), expected, `${name}: ${client.text}`)
     assert.ok(client.text.endsWith(TIMEOUT_408), `${name}: Fastify's 408 body last`)
-    assert.ok(client.at408 >= LIMIT - 10, `${name}: not before the limit (${client.at408.toFixed(0)} ms)`)
+    assert.ok(client.at408 >= LIMIT, `${name}: not before the limit (${client.at408.toFixed(0)} ms)`)
     assert.ok(client.closedAt < 3000, `${name}: closed (${client.closedAt.toFixed(0)} ms)`)
   }
   // the server side settles in its own time: the slot comes back, and the root handler writes its line for a body
@@ -417,6 +420,25 @@ test('not cut: handler time, keep-alive idle time and a WebSocket do not count',
   }
 })
 
+test('not cut: the sending of a response, to a client that stops reading for more than twice the limit', async () => {
+  const port = app.server.address().port
+  const client = rawClient(port)
+  client.socket.pause()
+  client.socket.write('GET /big HTTP/1.1\r\nHost: x\r\n\r\n')
+  await sleep(2.5 * LIMIT)
+  assert.equal(client.closedAt, null, 'still open while the client does not read')
+  client.socket.resume()
+  const received = () => {
+    const end = client.text.indexOf('\r\n\r\n')
+    return end < 0 ? 0 : client.text.length - end - 4
+  }
+  assert.ok(await waitFor(() => received() === BIG.length, 5000), `${received()} of ${BIG.length} bytes`)
+  assert.deepEqual(statuses(client.text.slice(0, 200)), [200])
+  assert.ok(!client.text.includes('HTTP/1.1 408 '))
+  assert.equal(client.closedAt, null)
+  client.socket.destroy()
+})
+
 test('pipelined: a cut destroys the connection, and an earlier request on it loses its answer but still runs', async () => {
   const port = app.server.address().port
   const { started, done } = held
@@ -429,7 +451,7 @@ test('pipelined: a cut destroys the connection, and an earlier request on it los
   assert.equal(held.done, done, 'and was still waiting at the cut')
   assert.deepEqual(statuses(client.text), [408], client.text)
   assert.ok(client.text.endsWith(TIMEOUT_408))
-  assert.ok(client.at408 >= LIMIT - 10, `cut at ${client.at408.toFixed(0)} ms`)
+  assert.ok(client.at408 >= LIMIT, `cut at ${client.at408.toFixed(0)} ms`)
   held.release()
   assert.ok(await waitFor(() => held.done === done + 1), 'the earlier handler runs to its end')
 })
@@ -438,7 +460,8 @@ test('slot timer first: an admitted upload with a shorter slot timeout is cut by
   const slotLimits = createUploadLimits(readUploadLimitsEnv({}))
   const server = Fastify({
     logger: false,
-    ...serverTimeoutOptions({ requestTimeoutMs: LIMIT }, { checkIntervalMs: CHECK }),
+    // the request limit well above the slot timeout: a stalled event loop must not let the 408 come first
+    ...serverTimeoutOptions({ requestTimeoutMs: 5 * LIMIT }, { checkIntervalMs: CHECK }),
   })
   server.register(uploadRoutes, { ...uploadOptions(slotLimits), slotTimeoutMs: 200 })
   await server.listen({ port: 0, host: '127.0.0.1' })
@@ -512,10 +535,10 @@ test("Node's rule: the header phase gets the smaller limit, the whole request th
       await closeServer(server)
     }
   }
-  const ordered = await run(900, 300)
-  assert.ok(ordered.headers >= 290 && ordered.headers < 900, `headers cut at ${ordered.headers.toFixed(0)} ms`)
-  assert.ok(ordered.body >= 890, `body cut at ${ordered.body.toFixed(0)} ms`)
-  const inverted = await run(300, 900)
-  assert.ok(inverted.headers >= 290 && inverted.headers < 900, `headers cut at ${inverted.headers.toFixed(0)} ms`)
-  assert.ok(inverted.body >= 890, `with the header limit above it, the body is cut at ${inverted.body.toFixed(0)} ms`)
+  const ordered = await run(1500, 300)
+  assert.ok(ordered.headers >= 300 && ordered.headers < 1500, `headers cut at ${ordered.headers.toFixed(0)} ms`)
+  assert.ok(ordered.body >= 1500, `body cut at ${ordered.body.toFixed(0)} ms`)
+  const inverted = await run(300, 1500)
+  assert.ok(inverted.headers >= 300 && inverted.headers < 1500, `headers cut at ${inverted.headers.toFixed(0)} ms`)
+  assert.ok(inverted.body >= 1500, `with the header limit above it, the body is cut at ${inverted.body.toFixed(0)} ms`)
 })

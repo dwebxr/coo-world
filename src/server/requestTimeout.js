@@ -32,11 +32,11 @@ export const HEADERS_TIMEOUT_MS = 60_000 // Node's default for the header phase,
 export const CHECK_INTERVAL_MS = 5_000
 // with the upload deadline off (UPLOAD_SLOT_TIMEOUT_S=0): the default slot timeout (120 s) plus the header limit
 export const FALLBACK_MS = 180_000
-// the most a request may send to the root's JSON and plain-text parsers: a body to a path without a route, read
-// before the 404. No route reads a body through them (/api/upload and /csp-report set their own limits), so this
-// only bounds what such a request makes the server hold until it is answered or cut. Fastify refuses a longer
-// body with 413 and closes the connection, before reading it when its Content-Length says so. Fastify's default
-// is 1 MiB; a route added later that takes a larger body sets its own bodyLimit
+// the most body data the root's JSON and plain-text parsers read: a body to a path without a route, read before
+// the 404. No route reads a body through them (/api/upload and /csp-report set their own limits), so this only
+// bounds the bytes read for such a request, not the memory they cost (buffers, the parse) nor how many there are.
+// Fastify refuses a longer body with 413 and closes the connection, before reading it when its Content-Length says
+// so. Fastify's default is 1 MiB; a route added later that takes a larger body sets its own bodyLimit
 export const ROOT_BODY_LIMIT = 16 * 1024
 // an operator's limit; it also refuses a value typed in milliseconds when that is above 86400 (180000 for 180 s, not
 // 60000 for 60 s); the derived value is held to it as well

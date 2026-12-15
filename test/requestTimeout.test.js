@@ -301,7 +301,14 @@ const builderSocket = {
   disconnected: false,
   player: { data: { rank: 1 }, isBuilder: () => true },
 }
-const assets = { upload: async () => {}, exists: async () => false }
+// the last upload the store was given
+let stored = null
+const assets = {
+  upload: async upload => {
+    stored = upload
+  },
+  exists: async () => false,
+}
 const uploadOptions = limits => ({
   readJWT,
   getSocket: id => (id === 'builder' ? builderSocket : undefined),
@@ -488,6 +495,10 @@ test('root body limit: 16 KiB for a body to a path without a route; a longer one
   assert.ok(await waitFor(() => statuses(at.text).length === 1), at.text)
   assert.deepEqual(statuses(at.text), [404])
   assert.ok(!/^connection: close/im.test(at.text), at.text)
+  // and the connection is used again
+  at.socket.write('GET /ping HTTP/1.1\r\nHost: x\r\n\r\n')
+  assert.ok(await waitFor(() => statuses(at.text).length === 2), at.text)
+  assert.deepEqual(statuses(at.text), [404, 200])
   // one byte more, declared: refused before it is read (only the headers are sent), and closed without a 408
   const declared = rawClient(port)
   declared.socket.write(POST_HEAD('/health', ROOT_BODY_LIMIT + 1))
@@ -528,6 +539,8 @@ test('root body limit: an upload larger than it is taken, by its own parser limi
   })
   assert.equal(response.status, 200, await response.text())
   assert.ok(payload.length > ROOT_BODY_LIMIT)
+  assert.equal(stored?.name, 'model.glb')
+  assert.ok(stored.buffer.equals(data), 'the bytes reach the store')
 })
 
 test('slot timer first: an admitted upload with a shorter slot timeout is cut by it, without an answer', async () => {

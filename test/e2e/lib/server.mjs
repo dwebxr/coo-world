@@ -14,7 +14,7 @@ const MEMORY_PROBE = path.join(E2E_DIR, 'lib', 'memory-probe.js')
 const MiB = 1024 * 1024
 
 // true once `promise` settles, false after `ms`; the timer is cleared either way, so it keeps no process alive
-async function within(promise, ms) {
+export async function within(promise, ms) {
   let timer
   const late = new Promise(resolve => (timer = setTimeout(() => resolve(false), ms)))
   try {

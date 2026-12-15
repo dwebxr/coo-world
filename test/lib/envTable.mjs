@@ -77,6 +77,7 @@ export const ENV_TABLE = {
   MONITOR_TICK: operator('`1`: a per-minute summary of server tick times in the log'),
   TOKEN_BALANCE_TTL_SECONDS: operator('how long a token balance is cached'),
   EVM_HOLDING_CONTRACTS: operator('the contracts player.getEvmHolding() may ask about'),
+  REQUEST_TIMEOUT_S: operator('how long a request may take to arrive'),
   UPLOAD_CONCURRENT_TOTAL: operator('upload limit'),
   UPLOAD_CONCURRENT_VISITORS: operator('upload limit'),
   UPLOAD_RESERVED_TRUSTED: operator('upload limit'),

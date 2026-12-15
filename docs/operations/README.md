@@ -8,7 +8,7 @@ To get a world running, start with the Quick Start in the [README](../../README.
 
 - [Uploads and served assets](uploads.md) - who may upload, the accepted file types, rate limits and quotas, the free-space floor, and how uploaded files are served
 - [Page headers and the Content-Security-Policy](page-security.md) - the headers the pages carry and `CSP_MODE`
-- [Connections and inbound packets](connections.md) - the time a request may take to arrive, connection limits, the places kept for ranked users, packet budgets and the world's size budgets
+- [Connections and inbound packets](connections.md) - the time a request may take to arrive, the body a path without a route accepts, connection limits, the places kept for ranked users, packet budgets and the world's size budgets
 - [Ranks, users and builders](ranks.md) - the `locked` world rule, the `users` table, and what a builder can do
 - [Clean-up](clean-up.md) - `CLEAN`: what is removed at start-up, what is kept, what it cannot see, and how to recover a file
 - [Backups](backups.md) - `npm run world:backup`

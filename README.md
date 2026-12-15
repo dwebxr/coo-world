@@ -172,7 +172,7 @@ The operator reference is in [docs/operations](docs/operations/README.md). Each 
 
 - **[Uploads and served assets](docs/operations/uploads.md)** - Who may upload, the accepted file types, rate limits and quotas, the free-space floor, and how uploaded files are served
 - **[Page headers and `CSP_MODE`](docs/operations/page-security.md)** - The headers the pages carry, and the world page's Content-Security-Policy. The default, `report`, protects nothing: it only logs what `enforce` would refuse
-- **[Connections and inbound packets](docs/operations/connections.md)** - Connection limits per address and in total, the places kept for admins, packet size and rate budgets, and the world's size budgets
+- **[Connections and inbound packets](docs/operations/connections.md)** - The time a request may take to arrive, the body a path without a route accepts, connection limits per address and in total, the places kept for admins, packet size and rate budgets, and the world's size budgets
 - **[Ranks, users and builders](docs/operations/ranks.md)** - A builder can change everything in the world: give the rank only to people you would let rebuild or empty it
 - **[Clean-up](docs/operations/clean-up.md)** - With `CLEAN=true`, unused blueprints and unreferenced assets are removed when the server starts. Read what it cannot see before relying on it
 - **[Backups](docs/operations/backups.md)** - `npm run world:backup`, what goes into the archive, and why it is not a backup until it is copied elsewhere

@@ -506,7 +506,7 @@ try {
     try {
       ok(
         limited.out.includes(
-          '[envs] a request must arrive within 1 s of its first byte, its headers within 1 s (REQUEST_TIMEOUT_S), less than 60 s plus UPLOAD_SLOT_TIMEOUT_S (180 s): an upload may meet this limit first'
+          '[envs] a request must arrive within 1 s of its first byte, its headers within 1 s (REQUEST_TIMEOUT_S), less than 60 s plus UPLOAD_SLOT_TIMEOUT_S (180 s together): an upload may meet this limit first'
         ),
         'the server says the limit at start-up'
       )
@@ -531,6 +531,24 @@ try {
     } finally {
       await limited.stop()
     }
+  })
+
+  // The root body limit (ROOT_BODY_LIMIT, src/server/requestTimeout.js), in the built server: a JSON body of 16 KiB + 1
+  // declared to a path without a route is refused with 413 before it is sent, and the connection is closed.
+  await step('root body limit: a JSON body over 16 KiB to a path without a route is answered 413', async () => {
+    const socket = net.connect(server.port, '127.0.0.1')
+    let text = ''
+    socket.on('data', data => (text += data.toString('latin1')))
+    socket.on('error', () => {})
+    const closed = new Promise(resolve => socket.on('close', resolve))
+    socket.write(
+      `POST /health HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\nContent-Length: ${16 * 1024 + 1}\r\n\r\n`
+    )
+    const done = await within(closed, 10000 * TIMEOUT_SCALE)
+    socket.destroy()
+    ok(done, `the connection was closed: ${text.slice(0, 120)}`)
+    ok(text.startsWith('HTTP/1.1 413 '), `a 413: ${text.slice(0, 80)}`)
+    return text.split('\r\n')[0]
   })
 
   // the uploaded VRM differs from the player's current avatar (the default world only ships avatar.vrm,

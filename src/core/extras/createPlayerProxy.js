@@ -63,10 +63,11 @@ export function isPlayerProxyCurrent(proxy) {
 
 // a script callback run by the host: no receiver, invoked without looking anything up on the function (a script
 // can put its own `call` on it), and a throw is reported instead of escaping into host code
-function callBack(fn) {
+function callBack(entity, fn) {
   if (typeof fn !== 'function') return
   try {
-    Reflect.apply(fn, undefined, [])
+    if (entity.callScript) entity.callScript(fn)
+    else Reflect.apply(fn, undefined, [])
   } catch (err) {
     console.error(err)
   }
@@ -382,7 +383,7 @@ export function createPlayerProxy(entity, player) {
         onEnd: () => {
           if (activeEffectConfig !== config) return
           activeEffectConfig = null
-          if (!entity.crashed && !world.fatalError && run === entity.deadHook && !run?.dead) callBack(onEnd)
+          if (!entity.crashed && !world.fatalError && run === entity.deadHook && !run?.dead) callBack(entity, onEnd)
         },
       }
       // On the server the message that tells the clients is admitted before anything changes (reserve: it counts

@@ -179,8 +179,8 @@ before(async () => {
     fs.copyFileSync(path.join(root, 'src/core', name), path.join(build, name))
   }
   await esbuild.build({
-    entryPoints: [path.join(root, 'src/server/index.js')],
-    outfile: path.join(build, 'index.js'),
+    entryPoints: ['index.js', 'scriptWatchdogWorker.js'].map(name => path.join(root, 'src/server', name)),
+    outdir: build,
     platform: 'node',
     format: 'esm',
     bundle: true,

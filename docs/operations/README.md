@@ -12,7 +12,7 @@ To get a world running, start with the Quick Start in the [README](../../README.
 - [Ranks, users and builders](ranks.md) - the `locked` world rule, the `users` table, and what a builder can do
 - [Clean-up](clean-up.md) - `CLEAN`: what is removed at start-up, what is kept, what it cannot see, and how to recover a file
 - [Backups](backups.md) - `npm run world:backup`
-- [Starting without app scripts](recovery.md) - `DISABLE_SERVER_SCRIPTS` and `?safemode`, to disable, mend or delete an app that misbehaves
+- [When an app's script misbehaves](recovery.md) - `SCRIPT_WATCHDOG_S`: a script that keeps the server from running is stopped; `DISABLE_SERVER_SCRIPTS` and `?safemode`: a start without app scripts, to disable, mend or delete an app
 
 ## Wallets and tokens
 

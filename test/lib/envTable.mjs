@@ -68,6 +68,7 @@ export const ENV_TABLE = {
   KICK_MINUTES: operator('how long a kick keeps a user out'),
   KICK_BY_ADDRESS: operator('a kick by an admin also holds new users from that address'),
   DISABLE_SERVER_SCRIPTS: operator('`true`: no app script runs on the server (recovery)'),
+  SCRIPT_WATCHDOG_S: operator('after how long a script that keeps the server from running ends it; 0: never'),
   HSTS_MAX_AGE: operator('the Strict-Transport-Security header'),
   CSP_MODE: operator("`report` or `enforce`: how the world page's Content-Security-Policy is sent"),
   CLEAN: operator('the clean-up of unused assets at start-up'),

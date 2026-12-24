@@ -49,6 +49,9 @@ test('backup: the archive is the world’s folder, with the database as one cons
   const insert = live.prepare('INSERT INTO users VALUES (?, ?)')
   for (let i = 0; i < 200; i++) insert.run(`u${i}`, `name ${i}`)
   assert.ok(fs.statSync(path.join(dir, 'db.sqlite-wal')).size > 0, 'the rows are in the log, not in the file yet')
+  // the script watchdog's list belongs to the world; its count is of the server's last starts and stays out
+  fs.writeFileSync(path.join(dir, 'script-stops.json'), '{}')
+  fs.writeFileSync(path.join(dir, 'script-watchdog.json'), '{}')
   live.exec('BEGIN')
   insert.run('uncommitted', 'not yet')
   const file = await backupWorld({ rootDir, world, now: new Date(2026, 10, 13, 9, 5, 7), log: quiet })
@@ -62,6 +65,7 @@ test('backup: the archive is the world’s folder, with the database as one cons
     'world/assets',
     'world/assets/model.glb',
     'world/db.sqlite',
+    'world/script-stops.json',
     'world/storage.json',
   ])
   assert.equal(fs.readFileSync(path.join(out, 'world/assets/model.glb'), 'utf8'), 'glb bytes')

@@ -30,3 +30,9 @@ export function wrapRawCode(code) {
   })()
   `
 }
+
+// whether a source is an app's script as it is run
+export function isWrappedCode(source) {
+  return source.startsWith(WRAPPER_HEAD)
+}
+const [WRAPPER_HEAD] = wrapRawCode('\0').split('\0')

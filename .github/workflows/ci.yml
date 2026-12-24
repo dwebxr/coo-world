@@ -65,6 +65,12 @@ jobs:
         timeout-minutes: 10
         run: node test/e2e/server-scripts.mjs
 
+      # App scripts that keep the server from running: it ends, and its next start runs all but the one that did
+      # (test/e2e/script-watchdog.mjs)
+      - name: Script watchdog (real server, no browser)
+        timeout-minutes: 10
+        run: node test/e2e/script-watchdog.mjs
+
       - name: Upload the logs of the runs without a browser
         if: ${{ failure() }}
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2

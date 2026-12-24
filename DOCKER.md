@@ -6,7 +6,7 @@ What this page says comes from the `Dockerfile`, `scripts/coo-entrypoint.sh`, `.
 
 The `Dockerfile` has two stages, both `FROM node:22.24.0-alpine` (the Node version in `.nvmrc` and in `engines`).
 
-- **Build stage.** Copies `package.json` and `package-lock.json`, runs `npm ci` (what the lock file names, as the CI workflow installs it; it fails when `package.json` and the lock disagree), copies the build context, runs `npm run build` (the client into `build/public`, the server into `build/index.js`) and then `npm prune --omit=dev`.
+- **Build stage.** Copies `package.json` and `package-lock.json`, runs `npm ci` (what the lock file names, as the CI workflow installs it; it fails when `package.json` and the lock disagree), copies the build context, runs `npm run build` (the client into `build/public`, the server into `build/index.js` and `build/scriptWatchdogWorker.js`) and then `npm prune --omit=dev`.
 - **Production stage.** Installs `curl` (for the health check), `brotli-libs>=1.2.1` and `su-exec` with `apk`; creates the group `nodeuser` (gid 1001) and the user `nodeuser` (uid 1001, in that group); copies `scripts/coo-entrypoint.sh` to `/usr/local/bin/coo-entrypoint.sh` (mode 755, set by `RUN chmod`); and copies from the build stage: `node_modules`, `build`, `src`, `package*.json` and `scripts`. `src` is needed at run time: the server copies the built-in assets and collections from `src/world` into the world folder when it starts. All of that is root's and is read by the server as `nodeuser`; a `COPY` keeps each file's mode, so a last step gives every file under `/app` that lacks it read for all, and every folder read and search (`find /app \( -type f ! -perm -444 -o -type d ! -perm -555 \) -exec chmod a+rX {} +`), and takes write away from group and others wherever a file or folder has it (`chmod go-w`): a file of mode 0600 in the checkout the image is built from would otherwise be unreadable for the server, and one of mode 0666 writable for it (`/app/scripts` is run by the entrypoint, as root, on the next start). No CI run shows that step changing anything (a fresh clone has no such file).
 - **Not in the image** (`.dockerignore` keeps them out of the build context): `world`, `.env` and `.env.*` (`.env.example` is in the context, but the production stage does not copy it), `*.md`, `.git`, `node_modules`, `.claude`. So the image holds no world data and no settings file. The server still reads `.env` files from its working directory (`/app`) when it starts, so a file you mount at `/app/.env` counts: see "The entrypoint" for what that means there.
 - **Entry point and command.** `ENTRYPOINT ["/usr/local/bin/coo-entrypoint.sh"]` and `CMD ["node", "build/index.js"]`, in `WORKDIR /app`. The entrypoint ends by replacing itself with the command (below), so the server is the container's first process (PID 1) and gets the stop signal itself. npm is not used to start it any more.
@@ -63,12 +63,12 @@ The image has no `.env` file, so every setting comes from the container's enviro
 | `ASSETS_S3_URI` | only with `ASSETS=s3`, where it must be an S3 address the server can read (scheme and credentials: `src/server/AssetsS3.js`) |
 
 - `ADMIN_CODE` is not needed to start. Because the image sets `NODE_ENV=production`, a container without it is `locked`: nobody can become admin with a code, and the server logs an error line saying so. Set `ADMIN_CODE` (16 or more random characters without spaces: `openssl rand -hex 16`), or `ADMIN_OPEN=true` if every visitor is meant to be an admin. Wrong codes are only slowed down: the code itself is the protection.
-- Several optional settings are checked as well (`UPLOAD_*`, `WS_CONNECT_*`, `WS_RESERVED_*`, `STORAGE_*`, `CLEAN_TRASH_DAYS`, `HSTS_MAX_AGE`, `DISABLE_SERVER_SCRIPTS` among them): a value the server refuses stops the start-up the same way. `.env.example` lists the settings with example values, which are not always what the server does when a setting is left out: `CLEAN=true` there turns the asset clean-up on at every start, and without `CLEAN` it is skipped (`[clean] skipped`). Read a setting's comment there before copying its line for a volume that already holds a world.
+- Several optional settings are checked as well (`UPLOAD_*`, `WS_CONNECT_*`, `WS_RESERVED_*`, `STORAGE_*`, `CLEAN_TRASH_DAYS`, `HSTS_MAX_AGE`, `DISABLE_SERVER_SCRIPTS`, `SCRIPT_WATCHDOG_S` among them): a value the server refuses stops the start-up the same way. `.env.example` lists the settings with example values, which are not always what the server does when a setting is left out: `CLEAN=true` there turns the asset clean-up on at every start, and without `CLEAN` it is skipped (`[clean] skipped`). Read a setting's comment there before copying its line for a volume that already holds a world.
 - The three addresses (`PUBLIC_WS_URL`, `PUBLIC_API_URL`, `ASSETS_BASE_URL`) are used by browsers, so they name the host and port as reached from outside the container. The `PUBLIC_` values the page is handed (a list of names: `src/core/extras/publicEnv.js`) are read when the container starts and served as `/env.js`; they do not have to be present at build time. A `PUBLIC_` name that is not on the list is not served, and the start-up log names it (its name, not its value; `PUBLIC_RPC_URL` alone is left out without being named).
 
 ## Where the world's data is
 
-The world folder is `WORLD` joined to the directory above `build/`: in the image that is `/app/<WORLD>`, so `/app/world` for `WORLD=world`. The entrypoint creates it if it is missing, and it belongs to 1001:1001 after every start as root, which `docker run --user 0` is too (a container started as another user changes no owner). It holds `db.sqlite` (unless `DB_URI` names a PostgreSQL database), `assets/` (with `ASSETS=local`), `collections/`, and later `storage.json`, `assets-trash/` and `backups/` (made by `npm run world:backup`: see `docs/operations/backups.md`).
+The world folder is `WORLD` joined to the directory above `build/`: in the image that is `/app/<WORLD>`, so `/app/world` for `WORLD=world`. The entrypoint creates it if it is missing, and it belongs to 1001:1001 after every start as root, which `docker run --user 0` is too (a container started as another user changes no owner). It holds `db.sqlite` (unless `DB_URI` names a PostgreSQL database), `assets/` (with `ASSETS=local`), `collections/`, and later `storage.json`, `script-stops.json` and `script-watchdog.json` (see `docs/operations/recovery.md`), `assets-trash/` and `backups/` (made by `npm run world:backup`: see `docs/operations/backups.md`).
 
 To keep the world, mount a volume or a host folder at that path: `-v "$(pwd)/world:/app/world"` for `WORLD=world`. The entrypoint changes the owner of what is in it: with a host folder on a Linux host, its files then belong to uid 1001 there too, which may not be your own user.
 
@@ -85,7 +85,7 @@ docker build -t coo-world .
 JWT_SECRET=$(openssl rand -hex 32)
 ADMIN_CODE=$(openssl rand -hex 16)
 
-docker run -d -p 3000:3000 \
+docker run -d --init --restart unless-stopped -p 3000:3000 \
   -v "$(pwd)/world:/app/world" \
   -e WORLD=world \
   -e PORT=3000 \
@@ -99,6 +99,8 @@ docker run -d -p 3000:3000 \
   -e ASSETS_BASE_URL=http://localhost:3000/assets \
   coo-world
 ```
+
+`--restart` starts the server again when it ends with an error, which it also does by itself when an app's script keeps it from running ([recovery](docs/operations/recovery.md)); `--init` puts Docker's small init process in front of it, so with this command the server is not PID 1.
 
 Replace `localhost:3000` in the three addresses with the host (and `wss://` / `https://`) your visitors use. A named volume (`-v coo-world-data:/app/world`) keeps the world without changing the owner of a folder on your machine.
 

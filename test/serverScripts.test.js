@@ -34,7 +34,7 @@ test('DISABLE_SERVER_SCRIPTS: said at start-up only when it is on', () => {
 // One app with a script, built. `search` is the page's query (a browser); without it there is no window (a server or
 // an agent). -> what ran, how often a model was
 // mounted, and the app
-async function build({ isServer, disabled, search }) {
+async function build({ isServer, disabled, search, watchdog }) {
   const runs = []
   const mounted = { count: 0 }
   const root = () => ({
@@ -78,6 +78,7 @@ async function build({ isServer, disabled, search }) {
     },
   })
   if (disabled !== undefined) world.serverScriptsDisabled = disabled
+  if (watchdog) world.scriptWatchdog = watchdog(runs)
   world.apps = new Apps(world)
   world.blueprints = new Blueprints(world)
   world.blueprints.add({ id: 'bp', version: 0, model: 'asset://a.glb', script: 'asset://a.js', props: { a: 1 } })
@@ -143,4 +144,29 @@ test('?safemode, with or without a value, keeps a browser from running app scrip
   for (const search of ['', '?a=safemode', '?safemodes=1']) {
     assert.deepEqual((await build({ isServer: false, search })).runs, ['exec'], search)
   }
+})
+
+test('a script the watchdog stopped is not run on the server; the app is built, and a new script runs', async () => {
+  const asked = []
+  const watchdog = runs => ({
+    beat: () => runs.push('beat'),
+    enter: () => runs.push('enter'),
+    leave: () => runs.push('leave'),
+    stops: (script, blueprint) => {
+      asked.push([script.code, blueprint.id])
+      return blueprint.script === 'asset://a.js'
+    },
+  })
+  const { world, app, runs, mounted } = await build({ isServer: true, watchdog })
+  assert.deepEqual([app.building, mounted.count, runs], [false, 1, []])
+  assert.deepEqual(asked, [['// the source', 'bp']])
+  world.blueprints.modify({ id: 'bp', version: 1, script: 'asset://b.js' })
+  await settle()
+  assert.deepEqual(runs, ['beat', 'enter', 'exec', 'leave'], 'the first run is told of')
+  runs.length = 0
+  app.update(0.1)
+  assert.deepEqual(runs, ['enter', 'update', 'leave'], 'and so is each call after it')
+  asked.length = 0
+  assert.ok((await build({ isServer: false, watchdog })).runs.includes('exec'))
+  assert.deepEqual(asked, [], 'it is asked on the server only')
 })

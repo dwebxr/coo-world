@@ -98,10 +98,15 @@ export class App extends Entity {
     return this.world.appsStopped === true
   }
 
-  // whether this world runs no app script: in a browser `?safemode`, on the server DISABLE_SERVER_SCRIPTS
-  // (src/server/serverScripts.js). The app is built all the same, model and all
-  scriptsOff() {
-    return safeMode || (this.world.network.isServer && this.world.serverScriptsDisabled === true)
+  // whether this script is not run for this app: in a browser with `?safemode`, on the server with
+  // DISABLE_SERVER_SCRIPTS (src/server/serverScripts.js) or when the script once kept the server from running
+  // (src/server/scriptWatchdog.js). The app is built all the same, model and all
+  scriptsOff(script) {
+    if (safeMode) return true
+    if (!this.world.network.isServer) return false
+    return (
+      this.world.serverScriptsDisabled === true || this.world.scriptWatchdog?.stops(script, this.blueprint) === true
+    )
   }
 
   async build(crashed) {
@@ -215,7 +220,7 @@ export class App extends Entity {
     const runScript =
       script &&
       !crashed &&
-      !this.scriptsOff() &&
+      !this.scriptsOff(script) &&
       (this.mode === Modes.ACTIVE || (this.mode === Modes.MOVING && !this.resetOnMove))
     // (this.mode === Modes.ACTIVE && script && !crashed) ||
     // (this.mode === Modes.MOVING && !this.resetOnMove && !this.scriptError)
@@ -235,7 +240,9 @@ export class App extends Entity {
         const controller = this.abortController
         const runFetch = (url, options) => this.fetchFor(run, controller, url, options)
         const runSetTimeout = (fn, ms) => this.setTimeoutFor(run, fn, ms)
-        this.script.exec(this.getWorldProxy(), this.getAppProxy(), runFetch, this.props, runSetTimeout)
+        this.world.scriptWatchdog?.beat()
+        const { script, props } = this
+        this.callScript(() => script.exec(this.getWorldProxy(), this.getAppProxy(), runFetch, props, runSetTimeout))
         if (this.n !== n || this.crashed || this.world.fatalError) return
         this.scriptError = null
       } catch (err) {
@@ -607,6 +614,19 @@ export class App extends Entity {
     }
   }
 
+  // A call into the script. The server's watchdog (src/server/scriptWatchdog.js) is told when it returned, and finds
+  // where it began on the stack by this function's name
+  callScript(fn, ...args) {
+    const watchdog = this.world.scriptWatchdog
+    if (!watchdog) return fn(...args)
+    watchdog.enter()
+    try {
+      return fn(...args)
+    } finally {
+      watchdog.leave()
+    }
+  }
+
   emit(name, a1, a2) {
     // a crashed app still gets its destroy event so the script can clean up; native work from it is
     // refused by the latched script boundaries
@@ -615,7 +635,7 @@ export class App extends Entity {
     if (!this.listeners[name]) return
     for (const callback of this.listeners[name]) {
       if (suppressed()) return
-      callback(a1, a2)
+      this.callScript(callback, a1, a2)
     }
   }
 
@@ -626,7 +646,7 @@ export class App extends Entity {
     const run = this.deadHook
     const wrapped = (...args) => {
       if (this.crashed || this.world.fatalError || run.dead) return
-      callback(...args)
+      this.callScript(callback, ...args)
     }
     listeners.set(name, wrapped)
     this.world.events.on(name, wrapped)
@@ -744,7 +764,7 @@ export class App extends Entity {
     assertScriptActive(this)
     return this.timers.set(() => {
       if (this.crashed || this.world.fatalError || run.dead) return
-      fn()
+      this.callScript(fn)
     }, ms)
   }
 

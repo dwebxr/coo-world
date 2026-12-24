@@ -118,7 +118,7 @@ export async function startServer({
   const closed = new Promise(resolve => child.once('close', resolve))
   const readMemory = memoryProbe ? memoryReader(child) : null
   // Stops the process (SIGTERM, then SIGKILL after 5 s), waits for its output to end, closes the log and removes the
-  // world directory. Each of those is tried whatever became of the one before; what failed is thrown at the end.
+  // world directory (not the suite's own, `worldDir`). Each of those is tried whatever became of the one before; what failed is thrown at the end.
   server.stop = async () => {
     const failed = []
     const attempt = (what, run) => {
@@ -155,7 +155,7 @@ export async function startServer({
     if (failed.length) throw new Error(`[harness] stopping the server: ${failed.join('; ')}`)
   }
   // A start-up that fails (the process ended early, or it did not say it listens before the deadline) stops what it
-  // started (the process, the log, the world directory) before it throws: the caller gets no handle to stop it with.
+  // started (the process, the log, a world directory it made) before it throws: the caller gets no handle to stop it with.
   // The error thrown is the start-up's; a cleanup that failed too is added to its message.
   const deadline = Date.now() + timeout
   try {

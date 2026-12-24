@@ -31,18 +31,19 @@ test('DISABLE_SERVER_SCRIPTS: said at start-up only when it is on', () => {
   assert.match(note.message, /^\[scripts\] DISABLE_SERVER_SCRIPTS is on: /)
 })
 
-const root = () => ({
-  position: { fromArray() {} },
-  quaternion: { fromArray() {} },
-  scale: { fromArray() {} },
-  activate() {},
-  deactivate() {},
-})
-
 // One app with a script, built. `search` is the page's query (a browser); without it there is no window (a server or
-// an agent). -> what ran, and the app
+// an agent). -> what ran, how often a model was
+// mounted, and the app
 async function build({ isServer, disabled, search }) {
   const runs = []
+  const mounted = { count: 0 }
+  const root = () => ({
+    position: { fromArray() {} },
+    quaternion: { fromArray() {} },
+    scale: { fromArray() {} },
+    activate: () => mounted.count++,
+    deactivate() {},
+  })
   const Apps = loadClient('core/systems/Apps.js', 'Apps')
   const App = loadClient('core/entities/App.js', 'App', {
     Entity,
@@ -89,7 +90,7 @@ async function build({ isServer, disabled, search }) {
   })
   world.entities.items.set('app', app)
   await settle()
-  return { world, app, runs }
+  return { world, app, runs, mounted }
 }
 
 const settle = async () => {
@@ -97,13 +98,15 @@ const settle = async () => {
 }
 
 test('a server with its scripts off builds an app and runs none of its script, on a rebuild neither', async () => {
-  const { world, app, runs } = await build({ isServer: true, disabled: true })
+  const { world, app, runs, mounted } = await build({ isServer: true, disabled: true })
   assert.equal(app.building, false, 'the build finished')
+  assert.equal(mounted.count, 1, 'with its model')
+  assert.ok(app.script, 'and its script at hand, for the editor')
   assert.equal(app.crashed, false)
   app.update(1)
   world.blueprints.modify({ id: 'bp', version: 1, props: { a: 2 } })
   await settle()
-  assert.equal(app.blueprint.version, 1, 'rebuilt')
+  assert.deepEqual([app.blueprint.version, app.building, mounted.count], [1, false, 2], 'rebuilt')
   app.crash()
   await settle()
   app.modify({ position: [1, 2, 3] })
@@ -131,7 +134,10 @@ test('the setting is the server’s: a client’s world runs its scripts whateve
 
 test('?safemode, with or without a value, keeps a browser from running app scripts', async () => {
   for (const search of ['?safemode', '?safemode=', '?safemode=1', '?a=b&safemode']) {
-    assert.deepEqual((await build({ isServer: false, search })).runs, [], search)
+    const { app, runs, mounted } = await build({ isServer: false, search })
+    assert.deepEqual(runs, [], search)
+    assert.deepEqual([app.building, mounted.count], [false, 1], `${search}: built with its model`)
+    assert.ok(app.script, `${search}: its script at hand, for the editor`)
   }
   for (const search of ['', '?a=safemode', '?safemodes=1']) {
     assert.deepEqual((await build({ isServer: false, search })).runs, ['exec'], search)

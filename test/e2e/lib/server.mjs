@@ -69,22 +69,27 @@ export function serverEnv(port, world, extra = {}) {
   }
 }
 
+export const newWorldDir = () => path.join(BUILD_ROOT, `world-e2e-${Math.random().toString(36).slice(2, 8)}`)
+
 // `worldSource`: an existing world directory to copy (local runs with the 5-app world); without it the
 // server bootstraps the default world from src/world on first boot
+// `worldDir`: a directory of the suite's own, at the same place, that stop() leaves: for a world started more than once.
+// The suite removes it
 // `preload`: a script the server process imports before its own entry (node --import), eg a test hook
 // `memoryProbe`: also preload memory-probe.js, start node with --expose-gc and open an IPC channel to it, for
 // server.retainedMiB()
 export async function startServer({
   port,
   worldSource,
+  worldDir: ownWorldDir,
   env = {},
   logPath,
   timeout = 120000,
   preload,
   memoryProbe = false,
 }) {
-  const world = `world-e2e-${Math.random().toString(36).slice(2, 8)}`
-  const worldDir = path.join(BUILD_ROOT, world)
+  const worldDir = ownWorldDir ?? newWorldDir()
+  const world = path.basename(worldDir)
   if (worldSource) fs.cpSync(worldSource, worldDir, { recursive: true })
   else fs.mkdirSync(worldDir, { recursive: true })
   const log = logPath ? fs.openSync(logPath, 'w') : null
@@ -144,7 +149,9 @@ export async function startServer({
       logOpen = false
       attempt('closing the log', () => fs.closeSync(log))
     }
-    attempt('removing the world directory', () => fs.rmSync(worldDir, { recursive: true, force: true }))
+    if (!ownWorldDir) {
+      attempt('removing the world directory', () => fs.rmSync(worldDir, { recursive: true, force: true }))
+    }
     if (failed.length) throw new Error(`[harness] stopping the server: ${failed.join('; ')}`)
   }
   // A start-up that fails (the process ended early, or it did not say it listens before the deadline) stops what it

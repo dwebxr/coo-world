@@ -176,6 +176,7 @@ The operator reference is in [docs/operations](docs/operations/README.md). Each 
 - **[Ranks, users and builders](docs/operations/ranks.md)** - A builder can change everything in the world: give the rank only to people you would let rebuild or empty it
 - **[Clean-up](docs/operations/clean-up.md)** - With `CLEAN=true`, unused blueprints and unreferenced assets are removed when the server starts. Read what it cannot see before relying on it
 - **[Backups](docs/operations/backups.md)** - `npm run world:backup`, what goes into the archive, and why it is not a backup until it is copied elsewhere
+- **[Starting without app scripts](docs/operations/recovery.md)** - `DISABLE_SERVER_SCRIPTS=true` starts the world without running any app's script on the server, to disable, mend or delete an app that misbehaves
 
 ## 🧩 Use Cases
 

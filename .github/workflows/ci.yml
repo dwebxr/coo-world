@@ -59,11 +59,17 @@ jobs:
         timeout-minutes: 10
         run: node test/e2e/access-control.mjs
 
-      - name: Upload the access-control logs
+      # A start without app scripts (DISABLE_SERVER_SCRIPTS), what an admin does then, and the start after it: the same
+      # kind of run, on a world that is started three times (test/e2e/server-scripts.mjs)
+      - name: Server scripts off and on again (real server, no browser)
+        timeout-minutes: 10
+        run: node test/e2e/server-scripts.mjs
+
+      - name: Upload the logs of the runs without a browser
         if: ${{ failure() }}
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
-          name: access-control
+          name: no-browser-runs
           path: test/e2e/out/
           if-no-files-found: ignore
 

@@ -35,6 +35,7 @@ import { createConnectionLimits, keptPlacesNote, readConnectionLimitsEnv } from 
 import { createWsRoute } from './wsRoute'
 import { assetRoutes, uploadRoutes } from './uploadRoutes'
 import { readKickEnv } from './kickList'
+import { readServerScriptsEnv, serverScriptsNote } from './serverScripts'
 import { describeHoldingContracts, readHoldingContractsEnv } from './evmHoldings'
 
 // check envs
@@ -63,6 +64,10 @@ if (readKickEnv(process.env).byAddress) {
     '[kick] KICK_BY_ADDRESS is on: after an admin kicks a player, new users from that address wait too. Behind a proxy that does not pass client addresses, that is every new user.'
   )
 }
+// DISABLE_SERVER_SCRIPTS (serverScripts.js): whether the apps' scripts run here; a bad value stops here
+const serverScripts = readServerScriptsEnv(process.env)
+const serverScriptsLine = serverScriptsNote(serverScripts)
+if (serverScriptsLine) console[serverScriptsLine.level](serverScriptsLine.message)
 // the contracts player.getEvmHolding() may ask about (evmHoldings.js): a bad value stops here, before the world
 // loads. Said only where EVM wallets are configured
 const holdingContracts = readHoldingContractsEnv(process.env)
@@ -188,6 +193,8 @@ const storage = new Storage(storageFile, { limits: storageLimits })
 // create world (its systems read their settings as they are made: one that refuses a value throws here, which
 // still ends the start-up)
 const world = createServerWorld()
+// before world.init, which builds the apps
+world.serverScriptsDisabled = serverScripts.disabled
 // from now on a stop saves: world.init hydrates the apps and starts their scripts before the server listens
 shutdown.attach({
   network: world.network,

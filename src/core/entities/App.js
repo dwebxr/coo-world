@@ -34,7 +34,8 @@ const Modes = {
 
 let safeMode = false
 if (typeof window !== 'undefined') {
-  safeMode = new URLSearchParams(window.location.search).get('safemode')
+  // with or without a value
+  safeMode = new URLSearchParams(window.location.search).has('safemode')
 }
 
 // the controls an app run made (app.control), released by unbuild (admission: runTeardown.js)
@@ -95,6 +96,12 @@ export class App extends Entity {
   // the apps were stopped for good (server shutdown, shutdown.js stopApps): no build may start or go on
   halted() {
     return this.world.appsStopped === true
+  }
+
+  // whether this world runs no app script: in a browser `?safemode`, on the server DISABLE_SERVER_SCRIPTS
+  // (src/server/serverScripts.js). The app is built all the same, model and all
+  scriptsOff() {
+    return safeMode || (this.world.network.isServer && this.world.serverScriptsDisabled === true)
   }
 
   async build(crashed) {
@@ -208,7 +215,7 @@ export class App extends Entity {
     const runScript =
       script &&
       !crashed &&
-      !safeMode &&
+      !this.scriptsOff() &&
       (this.mode === Modes.ACTIVE || (this.mode === Modes.MOVING && !this.resetOnMove))
     // (this.mode === Modes.ACTIVE && script && !crashed) ||
     // (this.mode === Modes.MOVING && !this.resetOnMove && !this.scriptError)

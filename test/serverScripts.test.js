@@ -68,6 +68,7 @@ async function build({ isServer, disabled, search }) {
       get: type =>
         type === 'script'
           ? {
+              code: '// the source',
               exec(_world, app) {
                 runs.push('exec')
                 app.on('update', () => runs.push('update'))
@@ -101,7 +102,7 @@ test('a server with its scripts off builds an app and runs none of its script, o
   const { world, app, runs, mounted } = await build({ isServer: true, disabled: true })
   assert.equal(app.building, false, 'the build finished')
   assert.equal(mounted.count, 1, 'with its model')
-  assert.ok(app.script, 'and its script at hand, for the editor')
+  assert.equal(app.script.code, '// the source', 'and the source at hand, for the editor')
   assert.equal(app.crashed, false)
   app.update(1)
   world.blueprints.modify({ id: 'bp', version: 1, props: { a: 2 } })
@@ -137,7 +138,7 @@ test('?safemode, with or without a value, keeps a browser from running app scrip
     const { app, runs, mounted } = await build({ isServer: false, search })
     assert.deepEqual(runs, [], search)
     assert.deepEqual([app.building, mounted.count], [false, 1], `${search}: built with its model`)
-    assert.ok(app.script, `${search}: its script at hand, for the editor`)
+    assert.equal(app.script.code, '// the source', `${search}: the source at hand, for the editor`)
   }
   for (const search of ['', '?a=safemode', '?safemodes=1']) {
     assert.deepEqual((await build({ isServer: false, search })).runs, ['exec'], search)

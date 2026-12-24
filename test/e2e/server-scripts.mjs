@@ -13,7 +13,8 @@
 //    its script's file.
 // And a value that is neither true nor false stops the start-up.
 //
-// The scripts are named by the hash of their bytes, as uploaded ones are: the clean-up removes no other.
+// The scripts are named by the hash of their bytes, as uploaded ones are: the clean-up leaves the files of the built-in
+// world, which are not named so, alone.
 //
 // What it does not ask: the upload of a script, the panes of the page an admin does this with, and `?safemode`
 // (test/serverScripts.test.js).

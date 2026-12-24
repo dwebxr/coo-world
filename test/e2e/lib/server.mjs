@@ -155,8 +155,8 @@ export async function startServer({
     if (failed.length) throw new Error(`[harness] stopping the server: ${failed.join('; ')}`)
   }
   // A start-up that fails (the process ended early, or it did not say it listens before the deadline) stops what it
-  // started (the process, the log, a world directory it made) before it throws: the caller gets no handle to stop it with.
-  // The error thrown is the start-up's; a cleanup that failed too is added to its message.
+  // started (the process, the log, a world directory that is not the suite's own) before it throws: the caller gets no
+  // handle to stop it with. The error thrown is the start-up's; a cleanup that failed too is added to its message.
   const deadline = Date.now() + timeout
   try {
     while (!server.out.includes(`server listening on port ${port}`)) {

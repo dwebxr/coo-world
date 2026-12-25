@@ -7,7 +7,8 @@
 //    timer, in a chat listener, after an await, while it calls another app's script, and in its first run, as the
 //    world loads; and one that never does. The world saves.
 // 2. Six times: one is told to, the server ends by itself with code 1 and the script is on the list in the world's
-//    folder. Started again, every script runs but those on the list, and the log names their apps.
+//    folder. Started again, every script runs but those on the list, and the log names their apps. What was changed
+//    just before the end, and not saved yet, is there.
 // 3. A script on the list that is replaced runs again. A script that is busy for less than the limit is left alone.
 // 4. The server hangs with no app's script in it: it ends too, and it is counted. After the third in a row
 //    a start runs no app script; a clean stop later, the next one tries again.
@@ -35,7 +36,7 @@ const told = (name, then) =>
 const SCRIPTS = {
   update: `let on = false\n${told('update', 'on = true')}\napp.on('update', () => { while (on) {} })`,
   timer: told('timer', 'setTimeout(() => { while (true) {} }, 20)'),
-  event: told('event', 'while (true) {}'),
+  event: told('event', "world.set('e2e', 'event'); while (true) {}"),
   await: told('await', ';(async () => { await null; await null; while (true) {} })()'),
   // each call to the other app's listener returns: it is not that one that is stopped
   caller: told('caller', "while (true) world.emit('e2e-tick', {})"),
@@ -55,7 +56,7 @@ const start = async (env = {}, options = {}) => {
   server = await startServer({
     port: PORT,
     worldDir,
-    env: { SCRIPT_WATCHDOG_S: String(LIMIT_S), SAVE_INTERVAL: '1', ...env },
+    env: { SCRIPT_WATCHDOG_S: String(LIMIT_S), SAVE_INTERVAL: '600', ...env },
     logPath: path.join(OUT, `script-watchdog-${++starts}.log`),
     ...options,
   })
@@ -106,7 +107,7 @@ try {
       if (name === 'first') {
         // its app is told while no script runs, and the start after that loads the world
         await server.stop()
-        await start({ DISABLE_SERVER_SCRIPTS: 'true' })
+        await start({ DISABLE_SERVER_SCRIPTS: 'true', SAVE_INTERVAL: '1' })
         const admin = await joinAsAdmin()
         admin.send('blueprintModified', { id: 'first-bp', version: 1, props: { loop: true } })
         await waitUntil(() => server.count('world saved') > 0, { message: 'a save' })
@@ -119,20 +120,33 @@ try {
         eq(failed, 1, 'the exit code')
       } else {
         const admin = await joinAsAdmin()
+        admin.installApp({ id: `late-${name}`, script: null })
+        if (i > 0) admin.send('entityRemoved', `late-${LOOPS[i - 1]}`)
         say(admin, `loop ${name}`)
         await ended(LIMIT_S + 20)
         eq(server.exited, 1, 'the exit code')
+        eq(server.count('world saved'), 0, 'saves before the end')
       }
       const list = listed()
       eq(list.length, i + 1, 'scripts on the list')
       eq(list[i].script, urls[name], 'the script on the list')
-      await start()
+      await start(name === 'first' ? { SAVE_INTERVAL: '1' } : {})
       const others = Object.keys(SCRIPTS).filter(other => !LOOPS.slice(0, i + 1).includes(other))
       await waitUntil(() => ran() === others.sort().join(), { message: `the scripts of ${others}, not ${ran()}` })
       for (const stopped of LOOPS.slice(0, i + 1)) {
         await waitUntil(() => server.lines(new RegExp(`\\[scripts\\] not run on the server: .*"${stopped}"`)).length, {
           message: `the line about ${stopped}`,
         })
+      }
+      if (name !== 'first') {
+        const { entities, blueprints } = (await joinAsAdmin()).snapshot
+        const late = list => list.map(item => item.id).filter(id => id.startsWith('late-'))
+        eq(late(entities).join(), `late-${name}`, 'the app added just before the end, without the one removed')
+        eq(late(blueprints).length, i + 1, 'the blueprints added just before each end')
+      }
+      if (name === 'event') {
+        const stored = JSON.parse(fs.readFileSync(path.join(worldDir, 'storage.json'), 'utf8'))
+        eq(stored.e2e, 'event', 'what the script stored just before the end')
       }
     })
   }

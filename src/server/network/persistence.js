@@ -16,6 +16,7 @@ import { SNAPSHOT_CAP } from '../../core/extras/writeLedger'
 import { joinStateReport, settingsBytes } from '../../core/extras/joinBudget'
 import { briefError } from '../../core/extras/logOnce'
 import { Ranks } from '../../core/extras/ranks'
+import { saveRow } from '../saveRow.js'
 
 const SAVE_INTERVAL = parseInt(process.env.SAVE_INTERVAL || '60') // seconds
 const defaultSpawn = '{ "position": [0, 0, 0], "quaternion": [0, 0, 0, 1] }'
@@ -186,26 +187,8 @@ export async function saveDirty() {
       await new Promise(resolve => setImmediate(resolve))
       if (this.saveExpired()) return
       try {
-        const upsert = db =>
-          db(table)
-            .insert({ ...record, createdAt: now, updatedAt: now })
-            .onConflict('id')
-            .merge({ ...record, updatedAt: now })
-        if (record === null) {
-          await this.db(table).where('id', id).delete()
-          if (replaces !== undefined) await this.db(table).where('id', replaces).delete()
-          counts.deleted++
-        } else if (replaces !== undefined && typeof this.db.transaction === 'function') {
-          await this.db.transaction(async trx => {
-            await upsert(trx)
-            await trx(table).where('id', replaces).delete()
-          })
-          counts.apps++
-        } else {
-          await upsert(this.db)
-          if (replaces !== undefined) await this.db(table).where('id', replaces).delete()
-          counts[table === 'blueprints' ? 'blueprints' : 'apps']++
-        }
+        await saveRow(this.db, table, id, { record, replaces }, now)
+        counts[record === null ? 'deleted' : table === 'blueprints' ? 'blueprints' : 'apps']++
         if (dirty.get(id)?.revision === revision) dirty.delete(id)
       } catch (err) {
         console.error(`[network] error saving ${table} ${id}: ${briefError(err)}`)
@@ -217,14 +200,37 @@ export async function saveDirty() {
   }
 }
 
+// the spawn and the settings, as { key: JSON }, where the database may not have them as they are now
+function unsavedConfig(network) {
+  const config = {}
+  for (const [key, saved] of network.loadedConfig) {
+    const value = JSON.stringify(key === 'settings' ? network.world.settings.serialize() : network.spawn)
+    if (network.dirtyConfig.has(key) || value !== saved) config[key] = value
+  }
+  return config
+}
+
+// Everything the database may not have yet, for an end that cannot wait for it (../unsavedChanges.js). Reads what is
+// there and writes nothing; no script's code runs in it (the records are text already).
+export function unsaved() {
+  const rows = dirty => {
+    const all = [...dirty].map(([id, { record, replaces }]) => ({ id, record, replaces }))
+    // a row that another one replaces goes with that one's write, never on its own (rekeyApp)
+    const replaced = new Set(all.map(row => row.replaces))
+    return all.filter(row => row.record || !replaced.has(row.id))
+  }
+  return {
+    blueprints: rows(this.dirtyBlueprints),
+    entities: rows(this.dirtyApps),
+    config: unsavedConfig(this),
+    users: this.userRows().unstoredValues(),
+  }
+}
+
 export async function flushBeforeExit(deadlineMs) {
   this.stopForFatal()
   this.flushDeadline = Date.now() + deadlineMs
-  const config = new Set()
-  for (const [key, saved] of this.loadedConfig) {
-    const data = key === 'settings' ? this.world.settings.serialize() : this.spawn
-    if (this.dirtyConfig.has(key) || JSON.stringify(data) !== saved) config.add(key)
-  }
+  const config = new Set(Object.keys(unsavedConfig(this)))
   // the script storage file (world.set) is written by its own queue, alongside the database writes. Its flush
   // refuses every later world.set, and it counts as saved only if, at the very end, nothing it accepted is unwritten
   const storage = typeof this.world.storage?.flush === 'function' ? this.world.storage : null

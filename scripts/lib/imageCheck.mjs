@@ -670,18 +670,18 @@ export const NOT_STOPPED_OR_SAVED = [
   '[server] close failed',
   // src/server/shutdown.js:68   log.error(`[server] final save failed: ${briefError(err)}`)
   '[server] final save failed',
-  // src/server/network/persistence.js:273-274 (flushBeforeExit)
+  // src/server/network/persistence.js:279-280 (flushBeforeExit)
   //   console.error(`[network] not persisted: blueprints=${…} apps=${…} config=${…} users=${…} storage=${…}`)
   '[network] not persisted',
-  // src/server/network/persistence.js:211 (saveDirty, a blueprint or app row)
+  // src/server/network/persistence.js:194 (saveDirty, a blueprint or app row)
   //   console.error(`[network] error saving ${table} ${id}: ${briefError(err)}`)
-  // src/server/network/persistence.js:305 (saveConfig, the settings or the spawn)
+  // src/server/network/persistence.js:311 (saveConfig, the settings or the spawn)
   //   this.logOnce(this, `config:${key}`, `[network] error saving ${key}: ${briefError(err)}`)
   '[network] error saving ',
-  // src/server/network/persistence.js:283 (saveConfig: the row was never read, and nothing of it is saved from here)
+  // src/server/network/persistence.js:289 (saveConfig: the row was never read, and nothing of it is saved from here)
   //   this.logOnce(this, `config-unloaded:${key}`, `[network] ${key} was not loaded; changes will not be saved`)
   'was not loaded; changes will not be saved',
-  // src/core/systems/ServerNetwork.js:679-680 (userRows' onFailure: a user's row the database refused)
+  // src/core/systems/ServerNetwork.js:683-684 (userRows' onFailure: a user's row the database refused)
   //   console.error(`[network] ${columns.join(', ')} of user ${…} not stored (kept in memory; written again …`)
   'not stored (kept in memory',
   // src/server/Storage.js:291 (the script storage file, which flushBeforeExit flushes through Storage.flush)

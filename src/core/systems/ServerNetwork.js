@@ -578,6 +578,10 @@ export class ServerNetwork extends System {
     return persistence.flushBeforeExit.call(this, deadlineMs)
   }
 
+  unsaved() {
+    return persistence.unsaved.call(this)
+  }
+
   saveConfig(key, data) {
     return persistence.saveConfig.call(this, key, data)
   }

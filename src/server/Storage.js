@@ -2,7 +2,7 @@ import fs from 'node:fs'
 import path from 'node:path'
 import { briefError } from '../core/extras/logOnce.js'
 import { previewValue } from '../core/extras/assetURL.js'
-import { removeTempFiles, writeFileAtomic } from './atomicWrite.js'
+import { removeTempFiles, writeFileAtomic, writeFileAtomicSync } from './atomicWrite.js'
 
 // explicit `.js` imports only: this module is exercised directly by node:test
 
@@ -310,5 +310,11 @@ export class Storage {
     if (this.writing) await this.writing
     if (this.dirty) await this.write()
     return this.saved()
+  }
+
+  // The same for an end that waits for nothing (unsavedChanges.js): what is not known to be in the file is written in
+  // one go. (A write under way gets no further without the main thread, which has stood still for seconds by then.)
+  saveNow() {
+    if (!this.saved()) writeFileAtomicSync(this.file, this.serialize())
   }
 }

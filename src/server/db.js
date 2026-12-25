@@ -70,6 +70,7 @@ export async function migrate(db, list = migrations) {
 
 /**
  * NOTE: always append new migrations and never modify pre-existing ones!
+ * What the last end left unsaved (unsavedChanges.js) is saved after them, in the shape it had before.
  */
 const migrations = [
   // add users table

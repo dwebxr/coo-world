@@ -483,14 +483,18 @@ test("network helper: a sourceRoot whose class does not import tips.js (from bef
   fs.writeFileSync(path.join(baseline, CLASS), source.replace(IMPORT, ''))
   const old = await loadNetwork({ sourceRoot: baseline })
   t.after(old.destroy)
-  // the network's modules in that bundle (each module of a bundle starts with a line of its path)
+  // the network's modules in that bundle (each module of a bundle starts with a line of its path; one
+  // in two pieces, around a module it imports, has two)
   const modules = fs.readFileSync(fileURLToPath(old.url), 'utf8').match(/^\/\/ src\/server\/network\/\S+$/gm)
-  assert.deepEqual(modules, [
-    '// src/server/network/solanaWallet.js',
-    '// src/server/network/evmWallet.js',
-    '// src/server/network/persistence.js',
-    '// src/server/network/authority.js',
-  ])
+  assert.deepEqual(
+    [...new Set(modules)],
+    [
+      '// src/server/network/solanaWallet.js',
+      '// src/server/network/evmWallet.js',
+      '// src/server/network/persistence.js',
+      '// src/server/network/authority.js',
+    ]
+  )
   const calls = []
   const network = makeNetwork(t, {
     net: old,

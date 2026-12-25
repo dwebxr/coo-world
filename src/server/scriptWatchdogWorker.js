@@ -183,12 +183,13 @@ function end(hash, scripts = []) {
   }
   const now = count(before => (named ? 0 : before + 1))
   if (now) log(`${now} such ends in a row (docs/operations/recovery.md)`)
+  // (time for the main thread to keep what was not saved, on a slow disk too)
   setTimeout(() => {
     process.kill(process.pid, 'SIGKILL')
     setTimeout(() => {
       log('the server did not end: stop it from outside (docs/operations/recovery.md)')
     }, 2 * tickMs)
-  }, 2 * tickMs)
+  }, 10 * tickMs)
 }
 
 const timer = setInterval(() => {

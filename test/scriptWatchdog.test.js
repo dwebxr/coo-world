@@ -446,6 +446,8 @@ test('the Worker on a main thread that is stuck', { concurrency: 3 }, async t =>
     writeCount(dir, 2)
     const { end, done, list, count, out } = await runChild(dir, ...args)
     assert.deepEqual({ end, done, list, count }, { end: 1, done: false, list: [script], count: 0 }, out)
+    // (what a server does to keep what it has not saved, on its main thread: unsavedChanges.js)
+    assert.equal(out.split(`on end in ${args[0]}\n`).length, 2, out)
     return out
   }
   await inThrees(t, {
@@ -486,8 +488,15 @@ test('the Worker on a main thread that is stuck', { concurrency: 3 }, async t =>
       const { end, done, count, out } = await runChild(dir, 'silent')
       assert.deepEqual([end, done, count], [0, true, 2], out)
       assert.match(out, /^fallback$/m)
+      assert.doesNotMatch(out, /on end/)
     },
   })
+})
+
+test('an end that is not the watchdog’s is left alone', async t => {
+  const { end, out } = await runChild(world(t), 'exit')
+  assert.equal(end, 0, out)
+  assert.doesNotMatch(out, /on end/)
 })
 
 test('the Worker leaves alone a main thread that is only busy', { concurrency: 3 }, async t => {
@@ -495,6 +504,7 @@ test('the Worker leaves alone a main thread that is only busy', { concurrency: 3
     const { end, done, list, count, out } = await runChild(world(t), ...args)
     assert.deepEqual({ end, done, list, count }, { end: 0, done: true, list: [], count: 0 }, out)
     assert.match(out, said)
+    assert.doesNotMatch(out, /on end/)
   }
   const again = /looking for the script it is in\n(.*\n)*\[scripts\] the server runs again/
   await inThrees(t, {

@@ -25,7 +25,8 @@ import { STOPS_FILE, readCount, readStops, removeUnfinished, writeCount } from '
 //   end and the one after it is without scripts again. A server that has run for ten minutes starts the count anew:
 //   what it is for is a server that does not get going.
 //
-// What is lost with such an end is what was not saved yet.
+// The server ends on its main thread (process.exit, which the Worker has it run), so `onEnd` can keep what was not saved
+// yet (unsavedChanges.js). A thread that has not ended ten seconds later is killed; then what was not saved is lost.
 
 export const WATCHDOG_DEFAULTS = Object.freeze({ seconds: 30 })
 const MIN_SECONDS = 5
@@ -58,11 +59,13 @@ const addressOf = url =>
     .replace(/[\p{Cc}\u2028\u2029]/gu, '')
     .slice(0, 2048)
 
-// `scriptsDisabled`: DISABLE_SERVER_SCRIPTS is on, so there is nothing to watch.
+// `scriptsDisabled`: DISABLE_SERVER_SCRIPTS is on, so there is nothing to watch. `onEnd`: called, synchronously, when the
+// watchdog ends the server.
 export function createScriptWatchdog({
   worldDir,
   seconds,
   scriptsDisabled = false,
+  onEnd = () => {},
   tickMs = 1000,
   settledMs = SETTLED_MS,
   log = console,
@@ -94,6 +97,16 @@ export function createScriptWatchdog({
     }
   }
 
+  // (the script that is stuck is still on the stack below this)
+  const onExit = () => {
+    if (Atomics.load(shared, SHARED.STATE) !== STATE.ENDING) return
+    try {
+      onEnd()
+    } catch (err) {
+      log.error(`[scripts] at the end: ${err?.message}`)
+    }
+  }
+
   const unwatch = () => {
     clearInterval(beating)
     beating = null
@@ -108,6 +121,7 @@ export function createScriptWatchdog({
     // before the world loads: from here on the main thread is watched
     start() {
       if (!watching) return
+      process.once('exit', onExit)
       const step = () => {
         // a debugger that holds the main thread looks like a script that does
         if (!inspector.url()) return this.beat()
@@ -175,6 +189,7 @@ export function createScriptWatchdog({
     stop() {
       unwatch()
       clearTimeout(settling)
+      process.off('exit', onExit)
     },
 
     // The server has stopped in order, with the world saved. The count of ends without a name starts anew, but for a

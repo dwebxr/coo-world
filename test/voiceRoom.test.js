@@ -3,7 +3,9 @@ import assert from 'node:assert/strict'
 import { EventEmitter } from 'node:events'
 // the installed SDK's own event names (it loads without a browser): a handler wired under another name fails here
 import { ParticipantEvent, RoomEvent } from 'livekit-client'
-import { loadClient } from './lib/clientHarness.mjs'
+import { clientWorld, loadClient } from './lib/clientHarness.mjs'
+import { readPacket, writePacket } from '../src/core/packets.js'
+import { VOICE_TOKEN_SECONDS } from '../src/core/extras/voiceToken.js'
 import { SCREEN_TARGET_MAX_LENGTH, screenTarget } from '../src/core/extras/screenShare.js'
 
 test('a share names its screen in metadata anyone can write: read as untrusted text', () => {
@@ -103,6 +105,7 @@ function client() {
     prepareVideoElement: () => {},
     createVoiceTap: () => null,
     screenTarget,
+    VOICE_TOKEN_SECONDS,
     document: { createElement: () => ({}) },
   }
   const ClientLiveKit = loadClient('core/systems/ClientLiveKit.js', 'ClientLiveKit', deps)
@@ -263,6 +266,104 @@ test('voice room: out of the world before the room is joined, it is never joined
     assert.equal(c.livekit.status.connected, true)
     assert.equal(room.disconnects, 0)
   }
+})
+
+// The snapshot's token lets its player in for ten minutes, and the room is joined at the player's first touch
+test('voice room: a player who first touches the world late joins with a token asked for then', async t => {
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: 1_000_000 })
+  const errors = t.mock.method(console, 'error', () => {})
+  const late = async () => {
+    const c = client()
+    c.asked = []
+    c.world.network.send = (...args) => c.asked.push(args)
+    c.room = await c.join()
+    t.mock.timers.setTime(Date.now() + VOICE_TOKEN_SECONDS * 1000)
+    c.joining = c.world.audio.go()
+    await null
+    assert.deepEqual(c.asked, [['requestVoiceToken']])
+    assert.deepEqual(c.room.connects, [])
+    return c
+  }
+  {
+    const c = await late()
+    c.livekit.onToken('newer')
+    await null
+    await null
+    assert.deepEqual(c.room.connects, [['wss://voice.example', 'newer']])
+    c.room.connected()
+    await c.joining
+    assert.equal(c.livekit.status.connected, true)
+    // one that nobody asked for changes nothing
+    c.livekit.onToken('stray')
+    assert.equal(c.room.connects.length, 1)
+  }
+  {
+    // no answer: said, and voice stays unconnected
+    const c = await late()
+    t.mock.timers.tick(60_000)
+    await c.joining
+    assert.deepEqual(c.room.connects, [])
+    assert.equal(c.livekit.status.connected, false)
+    assert.equal(errors.mock.callCount(), 1)
+    c.livekit.onToken('too late')
+    assert.deepEqual(c.room.connects, [])
+  }
+  {
+    // out of the world before the answer: never joined, and nothing said
+    const c = await late()
+    c.world.emit('kick', 'moderation')
+    c.livekit.onToken('newer')
+    await c.joining
+    assert.deepEqual(c.room.connects, [])
+    assert.equal(errors.mock.callCount(), 1)
+  }
+})
+
+test('the join is timed when it comes, not when a frame gets to it', async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: 1_000_000 })
+  const ClientNetwork = loadClient('core/systems/ClientNetwork.js', 'ClientNetwork', { readPacket })
+  const network = new ClientNetwork(clientWorld())
+  network.onPacket({ data: writePacket('pong', 1) })
+  assert.equal(network.snapshotAt, undefined)
+  network.onPacket({ data: writePacket('snapshot', { id: 'me' }) })
+  t.mock.timers.setTime(1_600_000)
+  assert.equal(network.snapshotAt, 1_000_000)
+})
+
+test('voice room: the token of the join serves for five minutes from when it came, a new one after that', async t => {
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: 1_000_000 })
+  for (const [minutes, asks] of [
+    [4.9, 0],
+    [5.1, 1],
+  ]) {
+    const c = client()
+    let asked = 0
+    c.world.network.send = () => asked++
+    // it came while the page was in the background, and is only handled now
+    c.world.network.snapshotAt = Date.now()
+    t.mock.timers.setTime(Date.now() + minutes * 60_000)
+    const room = await c.join()
+    c.world.audio.go()
+    await null
+    assert.equal(asked, asks, `${minutes} minutes`)
+    assert.equal(room.connects.length, 1 - asks)
+  }
+})
+
+test('voice room: ended while a new token is on its way: the room is not joined', async t => {
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: 1_000_000 })
+  const errors = t.mock.method(console, 'error', () => {})
+  const c = client()
+  c.world.network.send = () => {}
+  const room = await c.join()
+  t.mock.timers.setTime(Date.now() + VOICE_TOKEN_SECONDS * 1000)
+  const joining = c.world.audio.go()
+  c.livekit.onToken('newer')
+  c.livekit.destroy()
+  await joining
+  assert.deepEqual(room.connects, [])
+  assert.equal(c.livekit.status.connected, false)
+  assert.equal(errors.mock.callCount(), 0)
 })
 
 test('voice room: a player who leaves the world is no longer heard or shown, whatever the room says', async t => {
@@ -788,6 +889,10 @@ function server(env = { LIVEKIT_WS_URL: 'wss://voice.example', LIVEKIT_API_KEY: 
     TrackSource: { MICROPHONE: 'mic', SCREEN_SHARE: 'screen', SCREEN_SHARE_AUDIO: 'screen-audio', CAMERA: 'camera' },
     process: { env },
     uuid: () => 'room-1',
+    // (what becomes of who leaves: voiceLeave.test.js and voiceRemovals.test.js)
+    RoomServiceClient: class {},
+    createVoiceRemovals: () => ({ settled: async () => {} }),
+    VOICE_TOKEN_SECONDS,
   })
   const sent = []
   const here = new Set()
@@ -795,7 +900,10 @@ function server(env = { LIVEKIT_WS_URL: 'wss://voice.example', LIVEKIT_API_KEY: 
     network: { send: (name, data) => sent.push([name, data]) },
     entities: { getPlayer: id => (here.has(id) ? { data: { id } } : undefined) },
   }
-  return { livekit: new ServerLiveKit(world), sent, here, tokens }
+  const livekit = new ServerLiveKit(world)
+  // (the server's own, with which it asks the voice server)
+  tokens.length = 0
+  return { livekit, sent, here, tokens }
 }
 
 test('voice token: a microphone and a screen for this room, no data messages, no camera, no screen audio', async () => {
@@ -804,7 +912,7 @@ test('voice token: a microphone and a screen for this room, no data messages, no
   assert.equal(data.token, 'signed')
   assert.equal(data.wsUrl, 'wss://voice.example')
   assert.equal(s.tokens.length, 1)
-  assert.deepEqual(s.tokens[0].options, { identity: 'user-1' })
+  assert.deepEqual(s.tokens[0].options, { identity: 'user-1', ttl: 600 })
   assert.deepEqual(s.tokens[0].grants, [
     {
       room: 'room-1',

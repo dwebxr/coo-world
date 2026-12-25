@@ -371,7 +371,7 @@ function testTimers(t, timers) {
 export function stubWorld(net, fields = {}) {
   return {
     apps: { eventLedger: net.createEventLedger() },
-    livekit: { clearModifiers() {} },
+    livekit: { clearModifiers() {}, leave() {} },
     entities: { items: new Map() },
     ...fields,
   }

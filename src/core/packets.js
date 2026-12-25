@@ -51,6 +51,9 @@ const names = [
   'evmTipStatus',
   // client -> server: a client script's broadcast world.chat(); the server relays it as an app line (kind 'app')
   'appChat',
+  // client -> server and back: a voice token for a player who enters the voice room long after they joined the world
+  'requestVoiceToken',
+  'voiceToken',
 ]
 
 const byName = {}

@@ -105,7 +105,7 @@ function fixture(t, options = {}) {
   network.spawn = { position: [0, 0, 0], quaternion: [0, 0, 0, 1] }
   Object.assign(network.world, {
     settings: { serialize: () => ({}), effectiveRank: 0 },
-    livekit: { serialize: async () => ({}), clearModifiers() {} },
+    livekit: { serialize: async () => ({}), clearModifiers() {}, leave() {} },
     collections: { serialize: () => [] },
     chat: { serialize: () => [] },
     ai: { serialize: () => ({}) },

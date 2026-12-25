@@ -452,6 +452,7 @@ function voiceRoom({ connect }) {
     prepareVideoElement: () => {},
     createVoiceTap: () => null,
     screenTarget: () => null,
+    VOICE_TOKEN_SECONDS: 600,
     console: { log() {}, error: (...line) => log.errors.push(line.map(String).join(' ')) },
   })
   const world = new EventEmitter()

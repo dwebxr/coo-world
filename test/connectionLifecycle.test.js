@@ -82,7 +82,7 @@ function fixture(t, { pause, fail, existing = false, auth = { userId: 'player' }
   const serial = { serialize: () => [] }
   Object.assign(network.world, {
     settings: { ...serial, playerLimit: 0 },
-    livekit: { serialize: () => step('livekit', {}), clearModifiers() {} },
+    livekit: { serialize: () => step('livekit', {}), clearModifiers() {}, leave() {} },
     collections: serial,
     chat: serial,
     ai: serial,

@@ -7,6 +7,7 @@ import { prepareVideoElement } from './ClientLoader'
 import { createVoiceTap } from '../extras/voiceTap'
 import { mouthTarget, nextMouth, quantizeMouth } from '../extras/voiceLevel'
 import { screenTarget } from '../extras/screenShare'
+import { VOICE_TOKEN_SECONDS } from '../extras/voiceToken'
 
 const v1 = new THREE.Vector3()
 const v2 = new THREE.Vector3()
@@ -16,6 +17,8 @@ const q1 = new THREE.Quaternion()
 // beyond this a speaker's mouth stays closed and its voice is not sampled
 const LIPSYNC_MAX_DISTANCE = 20
 let lipsyncWarned = false
+// how long a new voice token is waited for
+const TOKEN_WAIT_MS = 10_000
 
 export class ClientLiveKit extends System {
   constructor(world) {
@@ -44,6 +47,8 @@ export class ClientLiveKit extends System {
     this.screenTargetWanted = null
     // this client is out of the world (kicked or disconnected) and so out of the voice room
     this.left = false
+    // takes the voice token this client has asked for (freshToken)
+    this.onToken = () => {}
   }
 
   start() {
@@ -134,13 +139,19 @@ export class ClientLiveKit extends System {
     this.room.on(RoomEvent.TrackUnsubscribed, this.onTrackUnsubscribed)
     this.room.on(RoomEvent.ParticipantMetadataChanged, this.onMetadataChanged)
     this.room.localParticipant.on(ParticipantEvent.IsSpeakingChanged, this.onLocalSpeaking)
+    const tokenAt = this.world.network.snapshotAt ?? Date.now()
     this.world.audio.ready(async () => {
       // audio becomes ready on the player's first touch, which may come after the world's connection has ended
       if (this.left) return
       // A voice server that cannot be reached (or refuses the token) is said here and voice stays unconnected. It
       // used to be an unhandled rejection: nothing awaits this callback (ClientAudio.ready, or its queue).
       try {
-        await this.room.connect(opts.wsUrl, opts.token)
+        let token = opts.token
+        if (Date.now() - tokenAt > (VOICE_TOKEN_SECONDS / 2) * 1000) {
+          token = await this.freshToken()
+          if (this.left) return
+        }
+        await this.room.connect(opts.wsUrl, token)
       } catch (err) {
         if (!this.left) console.error('[livekit] could not connect to the voice room:', err)
         return
@@ -148,6 +159,18 @@ export class ClientLiveKit extends System {
       if (this.left) return this.room.disconnect()
       this.status.connected = true
       this.emit('status', this.status)
+    })
+  }
+
+  // A new token from the world's server, in place of the one of the join, which lets nobody in after a while
+  freshToken() {
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error('no new voice token')), TOKEN_WAIT_MS)
+      this.onToken = token => {
+        clearTimeout(timer)
+        resolve(token)
+      }
+      this.world.network.send('requestVoiceToken')
     })
   }
 
@@ -422,6 +445,8 @@ export class ClientLiveKit extends System {
   }
 
   destroy() {
+    // for good: a connection still being made is ended when it comes (deserialize)
+    this.left = true
     this.world.settings.off('change', this.onSettingsChange)
     this.world.prefs?.off('change', this.onPrefsChange)
     this.world.off('kick', this.leave)

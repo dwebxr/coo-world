@@ -463,6 +463,7 @@ test('fatal stop suppresses save rearming and refuses mutating packets; a stoppe
     'onSetEvmTipReceive',
     'onRequestEvmTipIntent',
     'onEvmTip',
+    'onRequestVoiceToken',
   ]
   // Once stopped, a handler returns before it touches anything: the connection, the payload and its meta, the world
   // and the gating modules (the token gate's, the EVM sign-in's and tips') fail the test when they are read or called

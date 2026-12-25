@@ -13,6 +13,7 @@ test('the budgets: one for each kind of thing a person does by hand', () => {
     command: { rate: 2, burst: 10 },
     settings: { rate: 5, burst: 30 },
     moderation: { rate: 2, burst: 10 },
+    voiceToken: { rate: 0.1, burst: 3 },
     event: { rate: 320, burst: 1280 },
   })
   assert.ok(Object.isFrozen(ACTION_BUDGETS) && Object.isFrozen(ACTION_BUDGETS.chat))

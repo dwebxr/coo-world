@@ -64,6 +64,7 @@ function fixture(t) {
         return {}
       },
       clearModifiers() {},
+      leave() {},
     },
     collections: { serialize: () => [] },
     chat: { serialize: () => [] },

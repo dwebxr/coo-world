@@ -224,7 +224,8 @@ export function moderated(socket, playerId) {
 
 // The kicked player is told, closed, and kept out for a while (kickList.js: that user id, and with
 // KICK_BY_ADDRESS new users from its address when an admin kicks). Its client leaves the voice room on the kick
-// and every other client drops its voice and screen with the player (ClientLiveKit).
+// and every other client drops its voice and screen with the player (ClientLiveKit); once the connection has closed
+// the server takes the player out of the room as well (ServerNetwork.onDisconnect, ServerLiveKit.leave).
 export function onKick(socket, playerId, meta) {
   const player = this.moderated(socket, playerId)
   if (!player) return

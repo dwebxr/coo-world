@@ -454,7 +454,7 @@ test('ServerNetwork: a snapshot over its cap after every step refuses the join (
   network.world = {
     ...network.world,
     settings: { ...serial, playerLimit: 0 },
-    livekit: { ...serial, clearModifiers() {} },
+    livekit: { ...serial, clearModifiers() {}, leave() {} },
     collections: serial,
     chat: serial,
     ai: serial,

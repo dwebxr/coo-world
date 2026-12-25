@@ -40,6 +40,9 @@ export const ACTION_BUDGETS = Object.freeze({
   // a kick, a mute, a change of a player's rank (also the admin code's own toggle): each is written to everyone, a
   // rank to the database too. A bucket of its own, so that editing settings never leaves a moderator without one
   moderation: Object.freeze({ rate: 2, burst: 10 }),
+  // a new token for the voice room: a client asks for one, once, when its player first touches the world long after the
+  // join
+  voiceToken: Object.freeze({ rate: 0.1, burst: 3 }),
   // a script event from a client that the app takes on the server: one it has a listener for, or keeps while it
   // builds. A script that sends one a frame sends 60 to 240 a second, depending on the display; two apps doing so
   // at 144 Hz send 288, which passes. This bounds small events: one of 6 KiB or more costs the inbound gate

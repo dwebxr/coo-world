@@ -14,6 +14,7 @@ import {
   scriptSource,
 } from '../../src/core/extras/assetURL.js'
 import { AI_REFUSALS, createAiBudget, readAiAction, readAiLimitsEnv } from '../../src/server/aiBudget.js'
+import { codeStart, readChangelog, writeChangelog } from '../../src/server/aiChangelog.js'
 
 class System extends EventEmitter {
   constructor(world) {
@@ -40,6 +41,9 @@ export function load(file, name, extra = {}) {
     createAiBudget,
     readAiAction,
     readAiLimitsEnv,
+    codeStart,
+    readChangelog,
+    writeChangelog,
     isPlainObject,
     sanitizeBlueprintAdd,
     assetName,

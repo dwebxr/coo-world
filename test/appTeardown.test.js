@@ -943,3 +943,36 @@ test('effects: what an ended effect makes its script tell goes out before the ef
     { id: 'p1', ef: { snare: 0.5 } },
   ])
 })
+
+test('on a server with a watchdog, each call into a script is one that returned: events, timers, effects', async () => {
+  const seen = []
+  let depth = 0
+  const { world, app } = makeWorld(
+    (world, app, _fetch, _props, setTimeout) => {
+      const on = name => () => seen.push(`${name} ${depth}`)
+      app.on('update', on('update'))
+      world.on('enter', on('enter'))
+      setTimeout(on('timer'), 1)
+      world.getPlayer('p1').applyEffect({ freeze: true, duration: 60, onEnd: on('effect') })
+      seen.push(`first run ${depth}`)
+    },
+    { isServer: true }
+  )
+  world.scriptWatchdog = {
+    beat() {},
+    stops: () => false,
+    enter: () => depth++,
+    leave: () => seen.push(`returned ${--depth}`),
+  }
+  // (the first run is over by now: one more)
+  seen.length = 0
+  world.blueprints.modify({ id: 'bp', version: 1 })
+  await tick(20)
+  app.update(0.1)
+  world.events.emit('enter', {})
+  app.destroy()
+  for (const name of ['first run', 'timer', 'update', 'enter', 'effect']) {
+    const at = seen.findIndex(line => line.startsWith(`${name} `))
+    assert.deepEqual(seen.slice(at, at + 2), [`${name} 1`, 'returned 0'], `${name}: ${seen}`)
+  }
+})

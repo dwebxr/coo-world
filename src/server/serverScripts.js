@@ -13,9 +13,17 @@ export function readServerScriptsEnv(env) {
   return { disabled: flag === 'true' }
 }
 
-// what the start-up says about it: nothing while scripts run
-export function serverScriptsNote({ disabled }) {
+// What the start-up says about it: nothing while scripts run. `fallback`: they are off for this start because the last
+// ones had to be ended (scriptWatchdog.js), not by the setting
+export function serverScriptsNote({ disabled, fallback = false }) {
   if (!disabled) return null
+  if (fallback) {
+    return {
+      level: 'warn',
+      message:
+        '[scripts] this start runs no app script on the server: the last starts had to be ended because the server did not run, and no script could be named for it. Disable the app that was added or changed last, then stop the server normally: the next start tries the scripts again (docs/operations/recovery.md).',
+    }
+  }
   return {
     level: 'warn',
     message:

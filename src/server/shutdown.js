@@ -10,10 +10,11 @@ const EXIT_MARGIN_MS = 500
 
 // SIGINT/SIGTERM. Installed at the very start of the server, before the database, the cleaner and the world exist.
 // - Before attach() (start-up, nothing loaded that could have changed): the process exits 0 with a log line.
-// - After attach({ network, stopWorld, closeServer }) (the world exists, scripts may run): the first signal stops
+// - After attach({ network, stopWorld, closeServer, saved }) (the world exists, scripts may run): the first signal stops
 //   the world (no tick runs, app timers are cleared), stops accepting connections and runs the network's final save
 //   (ServerNetwork.flushBeforeExit: blueprints, apps, settings, spawn and the script storage file) under one
-//   deadline, then exits 0, or 1 when something was not saved (flushBeforeExit logs what).
+//   deadline, then exits 0, or 1 when something was not saved (flushBeforeExit logs what). `saved` is called before an exit
+//   with 0.
 // A second signal exits at once with 1. Open connections are not waited for: the exit closes them.
 export function installShutdown({
   proc = process,
@@ -63,6 +64,7 @@ export function installShutdown({
     let code = 0
     try {
       await saving
+      target.saved?.()
     } catch (err) {
       code = 1
       log.error(`[server] final save failed: ${briefError(err)}`)

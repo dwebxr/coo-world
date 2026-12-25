@@ -36,6 +36,7 @@ import { createWsRoute } from './wsRoute'
 import { assetRoutes, uploadRoutes } from './uploadRoutes'
 import { readKickEnv } from './kickList'
 import { readServerScriptsEnv, serverScriptsNote } from './serverScripts'
+import { createScriptWatchdog, readScriptWatchdogEnv } from './scriptWatchdog'
 import { describeHoldingContracts, readHoldingContractsEnv } from './evmHoldings'
 
 // check envs
@@ -68,6 +69,9 @@ if (readKickEnv(process.env).byAddress) {
 const serverScripts = readServerScriptsEnv(process.env)
 const serverScriptsLine = serverScriptsNote(serverScripts)
 if (serverScriptsLine) console[serverScriptsLine.level](serverScriptsLine.message)
+// SCRIPT_WATCHDOG_S (scriptWatchdog.js): after how long a script that keeps the server from running ends it; a bad
+// value stops here
+const scriptWatchdogConfig = readScriptWatchdogEnv(process.env)
 // the contracts player.getEvmHolding() may ask about (evmHoldings.js): a bad value stops here, before the world
 // loads. Said only where EVM wallets are configured
 const holdingContracts = readHoldingContractsEnv(process.env)
@@ -193,17 +197,31 @@ const storage = new Storage(storageFile, { limits: storageLimits })
 // create world (its systems read their settings as they are made: one that refuses a value throws here, which
 // still ends the start-up)
 const world = createServerWorld()
-// before world.init, which builds the apps
-world.serverScriptsDisabled = serverScripts.disabled
+// Before world.init, which builds the apps: which of their scripts run here. None with DISABLE_SERVER_SCRIPTS, or when
+// the watchdog had to end the last starts and could not say why; else not those it stopped.
+world.scriptWatchdog = createScriptWatchdog({
+  worldDir,
+  seconds: scriptWatchdogConfig.seconds,
+  scriptsDisabled: serverScripts.disabled,
+})
+world.serverScriptsDisabled = serverScripts.disabled || world.scriptWatchdog.fallback
+if (world.scriptWatchdog.fallback) {
+  const note = serverScriptsNote({ disabled: true, fallback: true })
+  console[note.level](note.message)
+}
 // from now on a stop saves: world.init hydrates the apps and starts their scripts before the server listens
 shutdown.attach({
   network: world.network,
   stopWorld: () => {
+    world.scriptWatchdog.stop()
     world.server.destroy()
     stopApps(world)
   },
   closeServer: () => fastify.close(),
+  saved: () => world.scriptWatchdog.saved(),
 })
+// from here on the watchdog's Worker watches whether this thread runs
+world.scriptWatchdog.start()
 // The world's app scripts start in world.init: from here an uncaught exception no longer ends the start-up (content
 // in a world must not be able to keep its server from starting), and the steps that can fail are awaited through
 // startup.step

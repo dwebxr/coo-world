@@ -449,7 +449,9 @@ export class Physics extends System {
                 })),
               }
             : { tag, playerId, isLocalPlayer }
-          Reflect.apply(fn, undefined, [event])
+          // (an app's callback: App.callScript)
+          if (entity?.callScript) entity.callScript(fn, event)
+          else Reflect.apply(fn, undefined, [event])
         } catch (err) {
           if (handlePhysicsFailure(err, { entity, world: this.world, phase: method })) continue
           const subject = run || registration

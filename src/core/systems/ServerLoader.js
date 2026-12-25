@@ -394,7 +394,11 @@ export class ServerLoader extends System {
       }
     }
     if (type === 'script') {
-      return async () => this.world.scripts.evaluate(await this.fetchText(url))
+      return async () => {
+        const script = this.world.scripts.evaluate(await this.fetchText(url))
+        this.world.scriptWatchdog?.loaded(script, url)
+        return script
+      }
     }
     if (type === 'audio') {
       return () => Promise.reject(null)

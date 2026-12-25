@@ -48,6 +48,25 @@ export async function writeFileAtomic(file, data, { fs: fsp = fs.promises } = {}
   }
 }
 
+// The same in one go, for a caller that cannot wait (scriptStops.js, in a Worker while the main thread is stuck). The
+// directory is not synced: what is written there is worth the rename, not a second failure.
+export function writeFileAtomicSync(file, data) {
+  const temp = tempPathFor(file)
+  let fd = null
+  try {
+    fd = fs.openSync(temp, 'wx')
+    fs.writeFileSync(fd, data)
+    fs.fsyncSync(fd)
+    fs.closeSync(fd)
+    fd = null
+    fs.renameSync(temp, file)
+  } catch (err) {
+    if (fd !== null) fs.closeSync(fd)
+    fs.rmSync(temp, { force: true })
+    throw err
+  }
+}
+
 // fsyncs the directory holding `file` (a write whose directory sync failed, tried again)
 export function syncDirectoryOf(file, { fs: fsp = fs.promises } = {}) {
   return syncDirectory(path.dirname(file), fsp)

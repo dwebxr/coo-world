@@ -641,3 +641,17 @@ for (const trigger of [false, true]) {
     trigger
   )
 }
+
+probe('real PhysX: an app’s callback is called through its callScript', ({ entity, body, step, healthy }) => {
+  const calls = []
+  entity.callScript = (fn, ...args) => {
+    calls.push('in')
+    fn(...args)
+    calls.push('out')
+  }
+  body('RigidBody', { type: 'static', tag: 'a', onContactStart: event => calls.push(event.tag) })
+  body('RigidBody', { tag: 'b', position: [1.5, 0, 0] })
+  step()
+  assert.deepEqual(calls, ['in', 'b', 'out'])
+  healthy()
+})

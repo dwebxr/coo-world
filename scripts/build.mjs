@@ -122,8 +122,9 @@ const clientHtmlDest = path.join(rootDir, 'build/public/index.html')
 
 {
   const serverCtx = await esbuild.context({
-    entryPoints: ['src/server/index.js'],
-    outfile: 'build/index.js',
+    // the script watchdog's Worker is a file of its own, beside the server (scriptWatchdog.js)
+    entryPoints: ['src/server/index.js', 'src/server/scriptWatchdogWorker.js'],
+    outdir: 'build',
     platform: 'node',
     format: 'esm',
     bundle: true,

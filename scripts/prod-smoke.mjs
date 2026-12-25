@@ -33,7 +33,14 @@ const STOP_TIMEOUT_MS = 20 * 1000
 // how long what npm started may outlive npm before it is stopped
 const LINGER_MS = 5_000
 // what the image's production stage copies besides node_modules; scripts/ is not needed to start
-const REQUIRED = ['build/index.js', 'build/public/index.html', 'src', 'package.json', 'package-lock.json']
+const REQUIRED = [
+  'build/index.js',
+  'build/scriptWatchdogWorker.js',
+  'build/public/index.html',
+  'src',
+  'package.json',
+  'package-lock.json',
+]
 const COPIED = ['build', 'src', 'scripts', 'package.json', 'package-lock.json']
 
 const repoDir = path.join(path.dirname(fileURLToPath(import.meta.url)), '..')

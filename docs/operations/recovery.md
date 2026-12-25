@@ -1,4 +1,22 @@
-# Starting without app scripts (`DISABLE_SERVER_SCRIPTS`)
+# When an app's script misbehaves on the server
+
+- [The server ended itself because of a script](#a-script-that-keeps-the-server-from-running-script_watchdog_s): `SCRIPT_WATCHDOG_S`
+- [Starting the server without app scripts](#starting-without-app-scripts-disable_server_scripts): `DISABLE_SERVER_SCRIPTS`
+
+## A script that keeps the server from running (`SCRIPT_WATCHDOG_S`)
+
+App scripts run on the server's main thread, and the server waits for each. When it has not run at all for `SCRIPT_WATCHDOG_S` seconds (30 unless set, 5 to 600), a watchdog looks which script it is in, five times, a second apart. When each look finds the server in one and the same call into a script, it writes that script down, says so in the log and ends the server, about five seconds after the limit. From its next start on the server runs every script but that one. `SCRIPT_WATCHDOG_S=0` turns all of this off.
+
+- **Something has to start the server again.** It ends with exit code 1; one that does not answer at all is killed. With Docker, `--restart unless-stopped` or `--restart on-failure`; with systemd, `Restart=on-failure`; Fly does it unless `fly.toml` sets another `[[restart]]` policy. Give the container `--init` as well ([DOCKER.md](../../DOCKER.md)).
+- **What was not saved is lost:** what changed since the last save (`SAVE_INTERVAL`), and with `SAVE_INTERVAL=0` since the start.
+- **What counts is the script's text.** Every app with that script is covered, linked copies or not. The log names them (`[scripts] not run on the server: …`) at each start. Browsers still run it.
+- **When scripts call each other,** the log line about the end names the others too (`with it: …`). If the stopped one looks harmless, look at those: its caller may be the one to mend.
+- **To get the app back,** give it a mended script: that is another script, and it runs at once. To have the same one run again, remove its entry from `script-stops.json` in the world's folder and restart.
+- **When the looks do not agree,** the server gets four times the limit: a long piece of work may end by itself. Then it is ended all the same, with the script that every look found, or with none to name. (Many short calls in a row are such work. What a script does after an `await` is not told apart like that: one piece after the other without a pause counts as one call.) After three ends in a row without a name, a start runs no app script at all, as with `DISABLE_SERVER_SCRIPTS=true`, and says so in the log. Disable the app that was added or changed last, then stop the server normally: the next start runs the scripts again. If that one has to be ended too, the start after it is without scripts again. (The count, `script-watchdog.json` in the world's folder, is for a server that does not get going: ten minutes of running, or a normal stop, start it anew.)
+- **A platform that is quicker.** If a health check restarts the server before the limit and about ten seconds more have passed, no script is named. Give the check more time, or set a lower limit.
+- **`Waiting for the debugger to disconnect...`** in the log is part of such an end. The watchdog asks Node's own debugger inside the process and opens no port. A server started with `--inspect` is not watched.
+
+## Starting without app scripts (`DISABLE_SERVER_SCRIPTS`)
 
 For a world with an app whose script fails or misbehaves on the server. With `DISABLE_SERVER_SCRIPTS=true` the server starts and runs as usual, but runs no app's script, so the app can be disabled, mended or deleted. Unset, empty or `false`: scripts run. Any other value stops the start-up.
 
@@ -7,7 +25,7 @@ For a world with an app whose script fails or misbehaves on the server. With `DI
 - **What it changes in the world's data: nothing.** Apps keep their scripts and settings, and script storage is left as it is. The start-up clean-up (`CLEAN`) runs as at any start.
 - **It is the server's setting.** An app's script runs in every browser too, and still does. To turn scripts off in your own browser, open the world with `?safemode` at the end of its address (`https://your.world/?safemode`, with or without a value). That is for that page only: other visitors' browsers and the server do not change.
 
-## Steps
+### Steps
 
 1. Make a [backup](backups.md).
 2. Set `DISABLE_SERVER_SCRIPTS=true` and restart. The start-up log says `[scripts] DISABLE_SERVER_SCRIPTS is on`.

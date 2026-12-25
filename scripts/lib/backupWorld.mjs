@@ -153,7 +153,8 @@ export async function backupWorld({
   try {
     const tree = path.join(work, 'tree')
     const staged = path.join(tree, name)
-    const skip = entry => entry === 'backups' || DATABASE_FILES.includes(entry)
+    // (the watchdog's count is of the server's last starts: src/server/scriptStops.js)
+    const skip = entry => entry === 'backups' || entry === 'script-watchdog.json' || DATABASE_FILES.includes(entry)
     stage(dir, staged, { skip, backups, link, own, log })
     const database = path.join(dir, DATABASE)
     if (fs.existsSync(database)) {

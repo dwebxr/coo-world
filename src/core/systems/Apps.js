@@ -22,6 +22,7 @@ import { jsonCopy } from '../extras/scriptText'
 import { readScriptData } from '../extras/scriptData'
 import { scriptChatMessage } from '../extras/chatPolicy'
 import { createLogOnce } from '../extras/logOnce'
+import { timestampFormats } from '../extras/timestampFormat'
 
 const _rayOrigin = new THREE.Vector3()
 const _rayDir = new THREE.Vector3()
@@ -213,6 +214,7 @@ export class Apps extends System {
       },
       getTimestamp(entity, format) {
         if (!format) return moment().toISOString()
+        timestampFormats.check(format, entity.data.id)
         return moment().format(format)
       },
       chat(entity, msg, broadcast) {

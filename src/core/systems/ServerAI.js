@@ -8,9 +8,15 @@ import { hashFile } from '../utils-server'
 import { anthropicEffort, anthropicRequest, readAnthropicText } from '../extras/anthropicRequest'
 import { assetName, assetRefusal, previewValue } from '../extras/assetURL'
 import { AI_REFUSALS, createAiBudget, readAiAction, readAiLimitsEnv } from '../../server/aiBudget'
+import { codeStart, readChangelog, writeChangelog } from '../../server/aiChangelog'
 
 const prefix = `app.remove(app.get('Block'))
 `
+// a script without that line, when it is its first code (a formatter may have written it a little differently)
+function withoutPrefix(code) {
+  const start = codeStart(code)
+  return code.slice(0, start) + code.slice(start).replace(/^app\.remove\(app\.get\((['"])Block\1\)\);?\r?\n/, '')
+}
 
 const docs = fs.readFileSync(path.join(__dirname, 'public/ai-docs.md'), 'utf8')
 
@@ -259,7 +265,7 @@ export class ServerAI extends System {
     if (job.signal.aborted) return
     // send prompt to ai to generate code
     const startAt = this.now()
-    const code = script.code.replace(prefix, '')
+    const code = withoutPrefix(script.code)
     const changelog = readChangelog(code)
     changelog.push(`edit: ${prompt}`)
     let output = await this.client.edit(code, prompt, { signal: job.signal })
@@ -280,7 +286,7 @@ export class ServerAI extends System {
     if (job.signal.aborted) return
     // send prompt to ai to generate code
     const startAt = this.now()
-    const code = script.code.replace(prefix, '')
+    const code = withoutPrefix(script.code)
     const changelog = readChangelog(code)
     let output = await this.client.fix(code, error, { signal: job.signal })
     output = stripCodeFences(output)
@@ -464,34 +470,6 @@ class GoogleClient extends ProviderClient {
     if (candidate.finishReason === 'MAX_TOKENS') throw new Error('the AI reply was cut off (maxOutputTokens)')
     return candidate.content.parts[0].text
   }
-}
-
-const changelogRegex = /\/\*\*[\s\S]*?changelog:[\s\S]*?\*\/\s*/
-const entryRegex = /\*\s*-\s*(.+)/g
-
-function readChangelog(code) {
-  // match changelog comment block
-  const match = code.match(changelogRegex)
-  if (!match) return []
-  const changelogBlock = match[0]
-  // extract individual entries (lines starting with * -)
-  const entries = []
-  let entryMatch
-  while ((entryMatch = entryRegex.exec(changelogBlock)) !== null) {
-    entries.push(entryMatch[1].trim())
-  }
-  return entries
-}
-
-function writeChangelog(code, changelog) {
-  // remove existing changelog header if exists
-  const changelogRegex = /\/\*\*[\s\S]*?changelog:[\s\S]*?\*\/\s*/
-  const cleanCode = code.replace(changelogRegex, '')
-  // construct new changelog header. An entry has the text of a request, which does not end the comment
-  const entries = changelog.map(entry => ` * - ${entry.replaceAll('*/', '* /')}`).join('\n')
-  const header = `/**\n * changelog:\n${entries}\n */\n\n`
-  // insert new header at beginning
-  return header + cleanCode.trimStart()
 }
 
 const fencePattern = /^```(?:\w+)?\s*([\s\S]*?)\s*```$/

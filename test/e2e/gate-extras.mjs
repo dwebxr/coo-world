@@ -573,7 +573,8 @@ try {
   })
 
   await step('AI create through the mock base URL', async () => {
-    const ai = await page.evaluate(async () => {
+    // (given as an argument: the page's sandbox does not take a function with this text in it)
+    const ai = await page.evaluate(async prompt => {
       const w = window.world
       const bp = {
         id: 'ai-bp',
@@ -611,7 +612,7 @@ try {
         true
       )
       await new Promise(r => setTimeout(r, 300))
-      w.network.send('ai', { name: 'create', blueprintId: 'ai-bp', appId: 'ai-app', prompt: 'a spinning cube' })
+      w.network.send('ai', { name: 'create', blueprintId: 'ai-bp', appId: 'ai-app', prompt })
       const t0 = Date.now()
       while (Date.now() - t0 < 30000) {
         const b = w.blueprints.get('ai-bp')
@@ -621,7 +622,7 @@ try {
       }
       const e = w.entities.get('ai-app')
       return { ok: false, script: w.blueprints.get('ai-bp')?.script, error: e?.scriptError?.message }
-    })
+    }, 'a spinning cube\n(red --> blue)')
     ok(ai.ok, JSON.stringify(ai))
     ok(aiCalls >= 1, 'mock called')
     // the generation request asks for the default refusal fallback and sets the effort explicitly

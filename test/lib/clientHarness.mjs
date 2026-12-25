@@ -62,6 +62,7 @@ import * as gltfLimits from '../../src/core/extras/gltfLimits.js'
 import { setDebugGlobal } from '../../src/core/extras/debugGlobals.js'
 import { LOADER_BUSY } from '../../src/core/extras/playerAvatarFallback.js'
 import * as aiBudget from '../../src/server/aiBudget.js'
+import * as aiChangelog from '../../src/server/aiChangelog.js'
 import { takeAsset } from '../../src/core/extras/appTools.js'
 
 class System extends EventEmitter {
@@ -80,6 +81,7 @@ export function loadClient(file, name, context = {}) {
     setDebugGlobal,
     LOADER_BUSY,
     ...aiBudget,
+    ...aiChangelog,
     Entity: class {},
     THREE,
     DEG2RAD: Math.PI / 180,

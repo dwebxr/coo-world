@@ -68,7 +68,7 @@ The image has no `.env` file, so every setting comes from the container's enviro
 
 ## Where the world's data is
 
-The world folder is `WORLD` joined to the directory above `build/`: in the image that is `/app/<WORLD>`, so `/app/world` for `WORLD=world`. The entrypoint creates it if it is missing, and it belongs to 1001:1001 after every start as root, which `docker run --user 0` is too (a container started as another user changes no owner). It holds `db.sqlite` (unless `DB_URI` names a PostgreSQL database), `assets/` (with `ASSETS=local`), `collections/`, and later `storage.json`, `script-stops.json` and `script-watchdog.json` (see `docs/operations/recovery.md`), `assets-trash/` and `backups/` (made by `npm run world:backup`: see `docs/operations/backups.md`).
+The world folder is `WORLD` joined to the directory above `build/`: in the image that is `/app/<WORLD>`, so `/app/world` for `WORLD=world`. The entrypoint creates it if it is missing, and it belongs to 1001:1001 after every start as root, which `docker run --user 0` is too (a container started as another user changes no owner). It holds `db.sqlite` (unless `DB_URI` names a PostgreSQL database), `assets/` (with `ASSETS=local`), `collections/`, and later `storage.json`, `script-stops.json`, `script-watchdog.json` and `unsaved-changes.json` (see `docs/operations/recovery.md`), `assets-trash/` and `backups/` (made by `npm run world:backup`: see `docs/operations/backups.md`).
 
 To keep the world, mount a volume or a host folder at that path: `-v "$(pwd)/world:/app/world"` for `WORLD=world`. The entrypoint changes the owner of what is in it: with a host folder on a Linux host, its files then belong to uid 1001 there too, which may not be your own user.
 

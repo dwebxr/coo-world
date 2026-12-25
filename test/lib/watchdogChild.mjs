@@ -19,6 +19,10 @@ const dog = createScriptWatchdog({
   worldDir,
   seconds: 5,
   tickMs: 100,
+  onEnd() {
+    console.log(`on end in ${kind}`)
+    if (kind === 'called') throw new Error('a fault at the end')
+  },
   createWorker(url, options) {
     shared = options.workerData.shared
     const file = fault in FILES ? FILES[fault] : './faultyWatchdogWorker.mjs'
@@ -97,6 +101,9 @@ if (fault === 'missing') await new Promise(resolve => worker.once('exit', resolv
 if (kind === 'batch') {
   // 100 calls that return, 1.5 s without a turn: three times the limit, and not the four that end the server
   for (let i = 0; i < 75; i++) callScript(props.quick)
+} else if (kind === 'exit') {
+  // an end of the server's own while it is watched
+  process.exit(0)
 } else if (!dog.fallback) {
   callScript(run, props)
 }

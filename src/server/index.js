@@ -37,6 +37,7 @@ import { assetRoutes, uploadRoutes } from './uploadRoutes'
 import { readKickEnv } from './kickList'
 import { readServerScriptsEnv, serverScriptsNote } from './serverScripts'
 import { createScriptWatchdog, readScriptWatchdogEnv } from './scriptWatchdog'
+import { applyUnsaved, keepUnsaved } from './unsavedChanges'
 import { describeHoldingContracts, readHoldingContractsEnv } from './evmHoldings'
 
 // check envs
@@ -173,6 +174,8 @@ await startup.step(() => collections.init({ rootDir, worldDir }))
 
 // init db
 const db = await startup.step(() => getDB({ worldDir }))
+// what the watchdog's last end left unsaved (unsavedChanges.js): before the clean-up looks what the world uses
+const run = await startup.step(() => applyUnsaved({ worldDir, db }))
 
 // init cleaner (before storage is opened: it reads storage.json itself, read-only)
 const storageFile = path.join(worldDir, '/storage.json')
@@ -203,6 +206,7 @@ world.scriptWatchdog = createScriptWatchdog({
   worldDir,
   seconds: scriptWatchdogConfig.seconds,
   scriptsDisabled: serverScripts.disabled,
+  onEnd: () => keepUnsaved({ worldDir, run, network: world.network, storage }),
 })
 world.serverScriptsDisabled = serverScripts.disabled || world.scriptWatchdog.fallback
 if (world.scriptWatchdog.fallback) {

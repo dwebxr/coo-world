@@ -174,6 +174,16 @@ export function createUserRows({ update, onFailure = () => {}, expired = () => f
       return count
     },
 
+    // and those changes: [userId, { column: value }]
+    unstoredValues() {
+      const changes = []
+      for (const [userId, entry] of entries) {
+        const columns = unstoredColumns(entry)
+        if (columns.length) changes.push([userId, Object.fromEntries(columns.map(name => [name, entry.values[name]]))])
+      }
+      return changes
+    },
+
     get size() {
       return entries.size
     },

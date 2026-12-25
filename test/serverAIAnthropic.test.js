@@ -214,3 +214,69 @@ test('server ai: a refused or cut-off reply replaces no script; the next request
   assert.equal(modified.length, 1)
   assert.equal(calls.length, 3)
 })
+
+// The world around the AI: a blueprint with a script, and what the AI saves for it
+function scriptWorld(ai, code) {
+  const saved = []
+  ai.world = {
+    blueprints: { get: () => ({ id: 'bp', version: 1, script: 'asset://old.js' }) },
+    loader: { get: () => ({ code }) },
+  }
+  ai.saveScript = async (_job, _id, script) => saved.push(script)
+  return saved
+}
+const job = () => ({ signal: new AbortController().signal })
+// the changelog comment as JavaScript reads it, and the code after it
+const parts = script => {
+  const start = script.indexOf('/**')
+  const end = script.indexOf('*/', start) + 2
+  return { header: script.slice(start, end), rest: script.slice(end).trim() }
+}
+
+test('server ai: whatever a request says stays in the changelog comment of the script', async () => {
+  const reply = { stop_reason: 'end_turn', content: [{ type: 'text', text: 'made()' }] }
+  const { ai } = makeAI({ env: { AI_MODEL: 'claude-opus-5-5' }, reply })
+  for (const prompt of [
+    'a box */ outside() /*',
+    '*/',
+    '**/ outside()',
+    '*/*/ outside()',
+    '/* a */ b',
+    'a\n*/\noutside()',
+  ]) {
+    const saved = scriptWorld(ai, '')
+    await ai.generate({ blueprintId: 'bp', prompt }, job())
+    const { header, rest } = parts(saved[0])
+    assert.equal(rest, 'made()', JSON.stringify(prompt))
+    assert.ok(header.startsWith('/**\n * changelog:\n * - create: '))
+    // and again on an edit, with the entry it finds
+    const edited = scriptWorld(ai, saved[0])
+    await ai.edit({ blueprintId: 'bp', prompt }, job())
+    const second = parts(edited[0])
+    assert.equal(second.rest, 'made()', JSON.stringify(prompt))
+    assert.match(second.header, / \* - create: [\s\S]* \* - edit: /)
+  }
+})
+
+test('server ai: a request without a comment end is in the changelog word for word', async () => {
+  const reply = { stop_reason: 'end_turn', content: [{ type: 'text', text: 'made()' }] }
+  const { ai } = makeAI({ env: { AI_MODEL: 'claude-opus-5-5' }, reply })
+  const saved = scriptWorld(ai, '/**\n * changelog:\n * - create: a 2 * 3 / 4 box\n */\n\nold()')
+  await ai.edit({ blueprintId: 'bp', prompt: 'make it // spin *' }, job())
+  assert.equal(
+    parts(saved[0]).header,
+    '/**\n * changelog:\n * - create: a 2 * 3 / 4 box\n * - edit: make it // spin *\n */'
+  )
+})
+
+test('server ai: an entry read from an older script is written the same way by the next edit or fix', async () => {
+  const reply = { stop_reason: 'end_turn', content: [{ type: 'text', text: 'made()' }] }
+  const { ai } = makeAI({ env: { AI_MODEL: 'claude-opus-5-5' }, reply })
+  const old = '/**\n * changelog:\n * - create: a box */ old()\n */\n\nold()'
+  for (const act of ['edit', 'fix']) {
+    const saved = scriptWorld(ai, old)
+    await ai[act]({ blueprintId: 'bp', prompt: 'spin', error: { message: 'x' } }, job())
+    assert.ok(saved[0].includes('/**\n * changelog:\n * - create: a box * /\n'), act)
+    assert.equal(parts(saved[0]).rest, 'made()', act)
+  }
+})

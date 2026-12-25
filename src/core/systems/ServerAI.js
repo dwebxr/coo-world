@@ -487,8 +487,8 @@ function writeChangelog(code, changelog) {
   // remove existing changelog header if exists
   const changelogRegex = /\/\*\*[\s\S]*?changelog:[\s\S]*?\*\/\s*/
   const cleanCode = code.replace(changelogRegex, '')
-  // construct new changelog header
-  const entries = changelog.map(entry => ` * - ${entry}`).join('\n')
+  // construct new changelog header. An entry has the text of a request, which does not end the comment
+  const entries = changelog.map(entry => ` * - ${entry.replaceAll('*/', '* /')}`).join('\n')
   const header = `/**\n * changelog:\n${entries}\n */\n\n`
   // insert new header at beginning
   return header + cleanCode.trimStart()

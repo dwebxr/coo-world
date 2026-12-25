@@ -1761,6 +1761,15 @@ export class ServerNetwork extends System {
     }
   }
 
+  // A new token for the voice room: the join's is good for ten minutes, and the room is joined when the player first
+  // touches the world
+  onRequestVoiceToken = async (socket, _data, meta) => {
+    if (this.stopping || !this.world.livekit.enabled) return
+    if (!this.spend(socket, 'voiceToken', meta)) return
+    const token = await this.world.livekit.createToken(socket.id)
+    if (!socket.disconnected) socket.send('voiceToken', { token })
+  }
+
   onPing = (socket, time) => {
     socket.send('pong', time)
   }
@@ -1771,12 +1780,14 @@ export class ServerNetwork extends System {
     this.scheduler.purge(socket)
     this.world.apps.eventLedger.purgeSocket(socket.id)
     this.world.livekit.clearModifiers(socket.id)
-    solanaGating.clearSocket(socket.id)
-    if (!this.stopping) socket.player?.destroy(true)
     // not for a connection another one of the same user has already replaced: what that user holds now is the new
     // connection's
     const current = this.sockets.get(socket.id)
-    if (!this.stopping && (!current || current === socket)) this.releaseApps(socket.id)
+    const left = !this.stopping && (!current || current === socket)
+    if (left) this.world.livekit.leave(socket.id)
+    solanaGating.clearSocket(socket.id)
+    if (!this.stopping) socket.player?.destroy(true)
+    if (left) this.releaseApps(socket.id)
     // only drop the entry that still refers to this socket
     if (current === socket) this.sockets.delete(socket.id)
   }

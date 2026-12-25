@@ -119,7 +119,7 @@ export function fixture(t, { env = {}, modules = {}, uuid = nextId } = {}) {
   world.collections = { serialize: () => [] }
   world.chat = { msgs: [], serialize: () => world.chat.msgs }
   world.ai = { serialize: () => ({ enabled: false }) }
-  world.livekit = { state: null, serialize: async () => world.livekit.state, clearModifiers() {} }
+  world.livekit = { state: null, serialize: async () => world.livekit.state, clearModifiers() {}, leave() {} }
   world.events = { emit() {} }
   network.spawn = { position: [0, 0, 0], quaternion: [0, 0, 0, 1] }
   network.settingsBytes = writePacket('settingsModified', world.settings.serialize()).length

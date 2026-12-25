@@ -26,7 +26,9 @@ from the players pane. In a world where everyone is an admin (no admin code), no
   wait too. So does everyone else who is new behind that address, and behind a proxy that does not pass client
   addresses that is every new user. Returning users are not affected. At most 4,096 kicked users and 4,096 addresses
   are held: a kick past that lets the oldest back in before its minutes are over. A restart forgets who was kicked,
-  and there is no other way to lift a kick.
+  and there is no other way to lift a kick. The server itself takes the player out of the voice room, as it does with
+  everyone who leaves the world. If the voice server cannot be reached the kick is made all the same, and the server
+  asks it again later.
 
 ### `/spawn set`
 

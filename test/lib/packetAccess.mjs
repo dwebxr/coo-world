@@ -180,6 +180,10 @@ export const PACKET_RULES = {
       'app-chat'
     ),
   ],
+  requestVoiceToken: [
+    e2e('any', "a new token for the voice room, for the sender's own player and nobody else", 'voice-token'),
+  ],
+  voiceToken: serverToClient('the token asked for'),
 }
 
 // The settings of a world that change who may do what. A case of the suite, or the test that covers it.

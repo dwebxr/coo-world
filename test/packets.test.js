@@ -60,6 +60,8 @@ const names = [
   'evmTip',
   'evmTipStatus',
   'appChat',
+  'requestVoiceToken',
+  'voiceToken',
 ]
 
 function capitalize(str) {

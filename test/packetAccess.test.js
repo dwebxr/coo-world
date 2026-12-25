@@ -40,7 +40,7 @@ const methodSource = method => source.match(new RegExp(`^  (?:async )?${method}(
 const handlers = registry.filter(entry => methodSource(entry.method)).map(entry => entry.name)
 
 test('the registry was read, and a packet goes to the method of its name and nowhere else', async t => {
-  assert.equal(names.length, 41, 'a packet was added or removed: give it a rule in test/lib/packetAccess.mjs')
+  assert.equal(names.length, 43, 'a packet was added or removed: give it a rule in test/lib/packetAccess.mjs')
   assert.equal(new Set(names).size, names.length)
   assert.ok(handlers.length > 25, `handlers found (${handlers.length})`)
   // so a name is handled exactly when the server has its `on<Name>`: each name, sent by a builder (whom the inbound

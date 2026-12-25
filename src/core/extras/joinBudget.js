@@ -27,7 +27,7 @@ import { SNAPSHOT_CAP } from './writeLedger.js'
 //   start-up for the largest joiner this configuration can have (ServerNetwork.measureFixedBytes: a 64-character
 //   id, the longest name and avatars the rules allow, its real tokens, whose size follows LIVEKIT_API_KEY), and
 //   each join measures its own. SNAPSHOT_FIXED_BYTES = 24 KiB is only what that is expected to stay under (8,811
-//   bytes for .env.example, 9,378 with LiveKit, 18,903 with a 4,096-character LIVEKIT_API_KEY): start-up logs when
+//   bytes for .env.example, about 9,400 with LiveKit, 18,900 with a 4,096-character LIVEKIT_API_KEY): start-up logs when
 //   it does not, and the measured value counts all the same. Until it is measured, 24 KiB counts.
 // Three rules use the bound W + fixed + P x 1 KiB <= SNAPSHOT_CAP (W the world state as counted, P the players):
 // - World growth is held to max(64, players present) with the start-up fixed part (fitsJoinState), so 64 players

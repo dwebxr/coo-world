@@ -1,11 +1,15 @@
-import { AccessToken, TrackSource } from 'livekit-server-sdk'
+import { AccessToken, RoomServiceClient, TrackSource } from 'livekit-server-sdk'
 
 import { System } from './System'
 import { uuid } from '../utils'
+import { VOICE_TOKEN_SECONDS } from '../extras/voiceToken'
+import { createVoiceRemovals } from '../../server/voiceRemovals'
 
 const levels = ['disabled', 'spatial', 'global']
 // how many muted user ids are kept (they travel in every join snapshot)
 const MUTED_MAX = 1024
+// how long a request to the voice server may take, in seconds
+const REQUEST_TIMEOUT = 3
 
 const levelPriorities = {
   disabled: 1,
@@ -28,17 +32,45 @@ export class ServerLiveKit extends System {
     // the user ids a moderator muted, oldest first. Kept when the player leaves, so a reconnect does not lift a
     // mute; not stored, so a restart does
     this.muted = new Set()
+    // who left the world, and leaves the voice room with it (leave)
+    this.removals = this.enabled ? this.createRemovals() : null
+  }
+
+  createRemovals() {
+    const service = new RoomServiceClient(this.wsUrl, this.apiKey, this.apiSecret, {
+      requestTimeout: REQUEST_TIMEOUT,
+      failover: false,
+    })
+    // One token object signs every request (each time a new token). The SDK would make one per request, and writes a
+    // warning for web pages with each, since this server has a `document` (ServerLoader).
+    const admin = new AccessToken(this.apiKey, this.apiSecret, { ttl: '10m' })
+    admin.addGrant({ roomAdmin: true, room: this.roomId })
+    service.authHeader = async () => ({ Authorization: `Bearer ${await admin.toJwt()}` })
+    return createVoiceRemovals({
+      room: this.roomId,
+      service,
+      isHere: id => !!this.world.entities.getPlayer(id),
+      isJoining: id => this.world.network.connecting.has(id),
+    })
   }
 
   async serialize(playerId) {
     if (!this.enabled) return null
+    // a player who comes back at once: the removal of who they were must not reach the room after them
+    await this.removals.settled(playerId)
     const data = {}
     data.wsUrl = this.wsUrl
     data.levels = this.levels
     data.muted = this.muted
-    // generate voice access token for the player
+    data.token = await this.createToken(playerId)
+    return data
+  }
+
+  // A token that lets the player into the voice room, for as long as VOICE_TOKEN_SECONDS
+  createToken(playerId) {
     const at = new AccessToken(this.apiKey, this.apiSecret, {
       identity: playerId,
+      ttl: VOICE_TOKEN_SECONDS,
     })
     const videoGrant = {
       room: this.roomId,
@@ -52,8 +84,17 @@ export class ServerLiveKit extends System {
       canUpdateOwnMetadata: true,
     }
     at.addGrant(videoGrant)
-    data.token = await at.toJwt()
-    return data
+    return at.toJwt()
+  }
+
+  // The player is out of the world (kicked, or their connection is gone): out of the voice room too, whatever their
+  // client does. Waits for nothing (voiceRemovals.js).
+  leave(playerId) {
+    this.removals?.leave(playerId)
+  }
+
+  destroy() {
+    this.removals?.stop()
   }
 
   // A mute is carried out by the clients that listen: each stops playing that player's voice and showing their

@@ -1341,6 +1341,7 @@ try {
       evmWalletStatus: { verified: true, wallet: `0x${'1'.repeat(40)}` },
       evmTipIntent: { id: 1, ok: true },
       evmTipStatus: { ticket: '0'.repeat(32), txHash: `0x${'1'.repeat(64)}`, state: 'confirmed' },
+      voiceToken: { token: 'p14-forged-token' },
     }
     const line = await chatLine('P14 a line before the forged packets')
     const names = namesOfClass('no-handler')
@@ -1364,6 +1365,28 @@ try {
     )
     eq(now.settings.rank, 0, 'the settings are as they were')
     return `${NONE}: the server has no handler for ${names.length} names, for any sender (and logs nothing)`
+  })
+
+  await run('voice-token', 'a new voice token is for the player who asks, whoever the packet names', async () => {
+    const marks = [visitor, admin].map(client => [client, client.mark()])
+    await send(visitor, 'requestVoiceToken', { playerId: admin.id })
+    // (made in its own time: the pong of the barrier can come first)
+    await waitUntil(() => got(...marks[0], 'onVoiceToken').length, {
+      timeout: 10000,
+      interval: 50,
+      message: 'the answer',
+    })
+    await barrier(admin)
+    const tokens = marks.map(([client, from]) => got(client, from, 'onVoiceToken').map(m => m.data.token))
+    eq(tokens[0].length, 1, 'the visitor was answered')
+    eq(tokens[1].length, 0, 'and nobody else')
+    ok(verifies(tokens[0][0], SECRETS.LIVEKIT_API_SECRET.value), 'signed for the voice server')
+    const { sub, exp, video } = tokenPayload(tokens[0][0])
+    eq(sub, visitor.id, 'for the visitor')
+    ok(exp <= Date.now() / 1000 + 600, `for ten minutes: ${exp}`)
+    const { livekit } = await fresh()
+    eq(video.room, tokenPayload(livekit.token).video.room, 'in the room everyone is in')
+    return 'the visitor asked and named the admin'
   })
 
   await run('chat-clear', 'a visitor cannot clear the chat with /chat clear; a builder can', async () => {

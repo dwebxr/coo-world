@@ -173,6 +173,8 @@ export class ClientNetwork extends System {
 
   onPacket = e => {
     const [method, data] = readPacket(e.data)
+    // when it came: it is handled with the next frame, which a page in a background tab may not have for long
+    if (method === 'onSnapshot') this.snapshotAt = Date.now()
     this.enqueue(method, data)
     // console.log('<-', method, data)
   }
@@ -306,6 +308,10 @@ export class ClientNetwork extends System {
 
   onMute = data => {
     this.world.livekit.setMuted(data.playerId, data.muted)
+  }
+
+  onVoiceToken = data => {
+    this.world.livekit.onToken(data.token)
   }
 
   // Solanaビルダーゲーティング: サーバー発行 nonce を solana-integration に中継

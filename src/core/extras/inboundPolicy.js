@@ -13,6 +13,7 @@ export const INBOUND_BYTE_LIMITS = Object.freeze({
   setEvmTipReceive: 32,
   requestEvmTipIntent: 192,
   evmTip: 160,
+  requestVoiceToken: 32,
   entityEvent: 64 * 1024,
   blueprintAdded: 64 * 1024,
   blueprintModified: 64 * 1024,

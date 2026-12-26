@@ -2,9 +2,9 @@ import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import fs from 'node:fs'
 import { EventEmitter } from 'node:events'
-import { PublicKey } from '@solana/web3.js'
 import { Ranks } from '../src/core/extras/ranks.js'
-import { clientWorld, loadClient } from './lib/clientHarness.mjs'
+import { clientWorld } from './lib/clientHarness.mjs'
+import { loadSolanaIntegration } from './lib/walletIntegrations.mjs'
 import { strictDecode } from '../src/core/extras/strictDecode.js'
 import { packetMethodById } from '../src/core/packets.js'
 
@@ -43,11 +43,9 @@ function setup(t, env = {}) {
     return { signature: new Uint8Array(64).fill(42) }
   }
   const rpcCalls = []
-  const create = loadClient('client/solana-integration.js', 'createSolanaIntegration', {
+  const create = loadSolanaIntegration({
     process: { env: { PUBLIC_TOKEN_MINT: address, ...env } },
     window: { solana: provider },
-    PublicKey,
-    Ranks,
     Connection: class {
       constructor() {
         rpcCalls.push('connection')
@@ -124,6 +122,7 @@ test('client: status gate and ack deadline', async t => {
   assert.equal(h.solana.isVerified(), false)
   assert.equal(h.events.length, 0)
   t.mock.timers.tick(14999)
+  await flush()
   assert.equal(h.solana.getState().status, 'signing')
   t.mock.timers.tick(1)
   assert.equal(await run.promise, null)

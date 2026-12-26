@@ -2,38 +2,11 @@ import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { EventEmitter } from 'node:events'
 import { Ranks } from '../src/core/extras/ranks.js'
-import { clientWorld, loadClient } from './lib/clientHarness.mjs'
+import { clientWorld } from './lib/clientHarness.mjs'
+import { loadEvmIntegration } from './lib/walletIntegrations.mjs'
 import { strictDecode } from '../src/core/extras/strictDecode.js'
 import { packetMethodById } from '../src/core/packets.js'
-import { isEvmAddress, isEvmSigninSignature, parseEvmChainIds, sameEvmAddress } from '../src/core/extras/evmChains.js'
-import { encodeTransfer, isTxHash } from '../src/core/extras/evmAbi.js'
-import {
-  KNOWN_CHAINS,
-  explorerTxUrl,
-  parseTipAmount,
-  parseTipTokens,
-  tipAmountReason,
-} from '../src/core/extras/evmTokens.js'
-import { WALLET_LINKS, isAppScheme, sameHost } from '../src/core/extras/walletLinks.js'
-import * as tipOutcome from '../src/core/extras/tipOutcome.js'
-
-const deps = {
-  isEvmAddress,
-  isEvmSigninSignature,
-  parseEvmChainIds,
-  sameEvmAddress,
-  encodeTransfer,
-  isTxHash,
-  KNOWN_CHAINS,
-  explorerTxUrl,
-  parseTipAmount,
-  parseTipTokens,
-  tipAmountReason,
-  WALLET_LINKS,
-  isAppScheme,
-  sameHost,
-  ...tipOutcome,
-}
+import { encodeTransfer } from '../src/core/extras/evmAbi.js'
 
 const checksummed = '0x19E7E376E7C213B7E7e7e46cc70A5dD086DAff2A'
 const lower = checksummed.toLowerCase()
@@ -87,10 +60,9 @@ function setup(t, { env = { PUBLIC_EVM_CHAIN_IDS: '137' }, provider = makeProvid
   world.chat = { add() {} }
   const states = []
   world.on('evm:state', state => states.push(state))
-  const create = loadClient('client/evm-integration.js', 'createEvmIntegration', {
+  const create = loadEvmIntegration({
     process: { env },
     window: win ?? makeWindow({ ethereum: provider }),
-    ...deps,
     ...context,
   })
   const evm = create(world, options)
@@ -121,11 +93,7 @@ test('evm client: disabled without PUBLIC_EVM_CHAIN_IDS and never touches the wi
   for (const env of [{}, { PUBLIC_EVM_CHAIN_IDS: '' }, { PUBLIC_EVM_CHAIN_IDS: 'polygon' }]) {
     const win = new Proxy({}, { get: () => assert.fail('disabled integration touched window') })
     const world = clientWorld()
-    const create = loadClient('client/evm-integration.js', 'createEvmIntegration', {
-      process: { env },
-      window: win,
-      ...deps,
-    })
+    const create = loadEvmIntegration({ process: { env }, window: win })
     assert.equal(create(world), null)
     assert.equal(world.evm, undefined)
     world.network.ws = null
@@ -168,6 +136,7 @@ test('evm client: status gate ignores foreign attempts, other wallets and unsoli
   assert.equal(h.evm.isVerified(), false)
   assert.equal(h.evm.getState().status, 'signing')
   t.mock.timers.tick(14999)
+  await flush()
   assert.equal(h.evm.getState().status, 'signing')
   t.mock.timers.tick(1)
   assert.equal(await run.promise, null)
@@ -710,6 +679,54 @@ test('evm tips: an account switch while waiting for the intent cancels it', asyn
   h.intent()
   assert.deepEqual(await pending, { ok: false, reason: 'cancelled' })
   assert.equal(h.sent().length, 0)
+})
+
+test('evm tips: a new sign-in with the same account while waiting for the intent cancels it', async t => {
+  const h = tipSetup(t)
+  await h.verify()
+  const pending = h.evm.tip({ playerId: 'p2', token: 'JPYC', amount: '1' })
+  await flush()
+  await h.verify()
+  h.intent()
+  assert.deepEqual(await pending, { ok: false, reason: 'cancelled' })
+  assert.equal(h.sent().length, 0)
+})
+
+test('evm tips: a withdrawn sign-in or a stopped world while waiting for the intent cancels it', async t => {
+  for (const end of [
+    h => h.world.network.onEvmWalletStatus({ verified: false }),
+    h => {
+      h.world.fatalError = 'stopped'
+    },
+  ]) {
+    const h = tipSetup(t)
+    await h.verify()
+    const pending = h.evm.tip({ playerId: 'p2', token: 'JPYC', amount: '1' })
+    await flush()
+    end(h)
+    h.intent()
+    assert.deepEqual(await pending, { ok: false, reason: 'cancelled' })
+    assert.equal(h.sent().length, 0)
+  }
+})
+
+test('evm tips: none starts in a stopped world, after the end of the connection, or without a sign-in that holds', async t => {
+  for (const [end, reason] of [
+    [
+      h => {
+        h.world.fatalError = 'stopped'
+      },
+      'unavailable',
+    ],
+    [h => h.evm.dispose('close'), 'unavailable'],
+    [h => h.world.network.onEvmWalletStatus({ verified: false }), 'not_verified'],
+  ]) {
+    const h = tipSetup(t)
+    await h.verify()
+    end(h)
+    assert.deepEqual(await h.evm.tip({ playerId: 'p2', token: 'JPYC', amount: '1' }), { ok: false, reason })
+    assert.equal(requests(h.world, 'RequestEvmTipIntent').length, 0)
+  }
 })
 
 test('evm tips: receiving can be switched only while verified and when tips are configured', async t => {

@@ -1,11 +1,9 @@
 import { PublicKey } from '@solana/web3.js'
 import { Ranks } from '../core/extras/ranks'
 import { parseRequiredTokenAmount } from '../core/extras/tokenRequirement'
+import { createWalletSignIn } from './walletSignIn'
 
 // デフォルト設定
-// nonce の返事を待つ上限 (サーバーのクールダウンは 5 秒)
-const NONCE_WAIT_MS = 15000
-
 const DEFAULT_CONFIG = {
   // HYPERトークンのミントアドレス (未設定なら機能無効)
   tokenMint: null,
@@ -50,128 +48,44 @@ export function createSolanaIntegration(world) {
   if (!config.tokenMint) return null
 
   const balances = world.network.tokenBalance
-  let generation = 0
-  let nextAttempt = 0
-  let active = null
   let provider = null
-  let disposed = false
-  let status = 'disconnected'
-  let address = null
-  let verified = false
+  // 接続の試行と検証の状態。無効化のたびに残高も捨てる (その通知で solana:state が出る)
+  const signIn = createWalletSignIn(world, {
+    nonceEvent: 'solana:builderNonce',
+    noncePacket: { name: 'requestBuilderNonce', addressField: 'walletAddress' },
+    onInvalidate: () => balances.invalidate(),
+  })
+  const { current, send, invalidate } = signIn
 
-  const getState = () => ({ status, address, ...balances.peek(), verified })
+  const getState = () => ({
+    status: signIn.status,
+    address: signIn.address,
+    ...balances.peek(),
+    verified: signIn.verified,
+  })
   const publish = () => world.emit('solana:state', getState())
-  const current = run => !disposed && !world.fatalError && active === run && generation === run.generation
-  const send = (name, data) => {
-    try {
-      return world.network.send(name, data) === true
-    } catch {
-      return false
-    }
-  }
-  const clearAttempt = () => {
-    if (!active) return
-    for (const cleanup of active.cleanups) cleanup()
-    active.cleanups.clear()
-    active = null
-  }
-
-  // プロバイダーを待つ前に必ず同期で無効化する
-  const invalidate = reason => {
-    generation++
-    clearAttempt()
-    verified = false
-    if (reason !== 'attempt' && reason !== 'failure') address = null
-    status = address ? 'unverified' : 'disconnected'
-    balances.invalidate()
-  }
 
   const fail = run => {
     if (!current(run)) return
     invalidate('failure')
-    status = 'unverified'
+    signIn.status = 'unverified'
     // 検証要求を送った後の失敗 (確認待ちの期限切れなど) では、遅れて届く成功でサーバーだけが
-    // 検証済みのまま残らないように取り下げる。それより前の失敗ではサーバーは未検証なので送らない
+    // 検証済みのまま残らないように取り下げる。それより前の失敗では、この試行で取り下げるものがないので送らない
     if (run.verifySent) send('revokeBuilderByToken', {})
     publish()
     world.emit('toast', 'Could not verify your wallet. Please sign again.')
   }
 
-  // クールダウンの再送を含め、nonce 待ちは合計 15 秒まで
-  const waitForNonce = run =>
-    new Promise(resolve => {
-      let retried = false
-      let retryTimer
-      const finish = value => {
-        clearTimeout(timer)
-        clearTimeout(retryTimer)
-        world.off('solana:builderNonce', onNonce)
-        run.cleanups.delete(cancel)
-        resolve(value)
-      }
-      const cancel = () => finish(null)
-      const onNonce = data => {
-        if (!current(run) || data?.attempt !== run.id) return
-        if ('retryAfterMs' in data) {
-          if (retried || !Number.isFinite(data.retryAfterMs) || data.retryAfterMs <= 0 || data.retryAfterMs > 5000) {
-            return finish(null)
-          }
-          retried = true
-          retryTimer = setTimeout(() => {
-            if (!current(run) || !send('requestBuilderNonce', { walletAddress: address, attempt: run.id })) finish(null)
-          }, data.retryAfterMs)
-          return
-        }
-        if (
-          typeof data.nonce !== 'string' ||
-          data.nonce.length !== 64 ||
-          !/^[a-f0-9]{64}$/.test(data.nonce) ||
-          typeof data.message !== 'string'
-        ) {
-          return finish(null)
-        }
-        const bytes = new TextEncoder().encode(data.message)
-        if (!bytes.length || bytes.length > 1024) return finish(null)
-        finish({ nonce: data.nonce, bytes })
-      }
-      const timer = setTimeout(cancel, NONCE_WAIT_MS)
-      run.cleanups.add(cancel)
-      world.on('solana:builderNonce', onNonce)
-    })
-
-  const waitForAck = run =>
-    new Promise(resolve => {
-      const finish = value => {
-        clearTimeout(timer)
-        run.ack = null
-        run.cleanups.delete(cancel)
-        resolve(value)
-      }
-      const cancel = () => finish(null)
-      const timer = setTimeout(cancel, 15000)
-      run.ack = finish
-      run.cleanups.add(cancel)
-    })
-
   // このゲートを通った status だけがキャッシュとスクリプトイベントに影響する
   const onWalletStatus = data => {
-    if (disposed || world.fatalError || typeof data?.verified !== 'boolean') return
-    if (Object.prototype.hasOwnProperty.call(data, 'attempt')) {
-      if (!Number.isInteger(data.attempt) || data.attempt < 1 || data.attempt > 0x7fffffff) return
-      if (!active || !current(active) || data.attempt !== active.id) return
-      if (data.verified && (data.wallet !== address || !isWalletAddress(data.wallet))) return
-    } else if (data.verified) {
-      return
-    }
-    verified = data.verified
-    if (verified) status = 'verified'
-    else if (!active || status === 'verified') status = address ? 'unverified' : 'disconnected'
+    if (!signIn.accepts(data, wallet => wallet === signIn.address && isWalletAddress(wallet))) return
+    signIn.setVerified(data.verified)
     balances.invalidate()
-    active?.ack?.(data)
+    signIn.answerVerdict(data)
     if (world.network.isClient && world.entities.player) {
-      world.events.emit('wallet', Object.freeze({ playerId: world.entities.player.data.id, verified }))
+      world.events.emit('wallet', Object.freeze({ playerId: world.entities.player.data.id, verified: signIn.verified }))
     }
-    if (verified) void balances.get()
+    if (signIn.verified) void balances.get()
   }
 
   const detachProvider = () => {
@@ -197,17 +111,14 @@ export function createSolanaIntegration(world) {
     return true
   }
   const onAccountChanged = () => {
-    if (disposed || !provider) return
+    if (signIn.disposed || !provider) return
     disconnect()
     world.emit('toast', 'Wallet changed. Reconnect and sign again.')
   }
 
   const connect = async () => {
-    if (disposed || world.fatalError) return null
-    invalidate('attempt')
-    const run = { generation, id: null, cleanups: new Set() }
-    active = run
-    status = 'connecting'
+    if (!signIn.usable()) return null
+    const run = signIn.begin()
     publish()
     try {
       detachProvider()
@@ -218,14 +129,10 @@ export function createSolanaIntegration(world) {
       await wallet.connect()
       if (!current(run)) return null
       const publicKey = wallet.publicKey?.toString()
-      if (!isWalletAddress(publicKey) || nextAttempt === 0x7fffffff) throw new Error('invalid wallet attempt')
-      address = publicKey
-      run.id = ++nextAttempt
-      status = 'signing'
+      if (!isWalletAddress(publicKey)) throw new Error('invalid wallet address')
+      signIn.setAccount(run, publicKey)
       publish()
-      const nonceWait = waitForNonce(run)
-      if (!send('requestBuilderNonce', { walletAddress: address, attempt: run.id })) throw new Error('send refused')
-      const challenge = await nonceWait
+      const challenge = await signIn.requestNonce(run)
       if (!current(run)) return null
       if (!challenge) throw new Error('nonce unavailable')
       const signed = await wallet.signMessage(challenge.bytes, 'utf8')
@@ -236,23 +143,19 @@ export function createSolanaIntegration(world) {
       for (const byte of signature) {
         if (!Number.isInteger(byte) || byte < 0 || byte > 255) throw new Error('invalid signature')
       }
-      const ackWait = waitForAck(run)
-      if (
-        !send('requestBuilderByToken', {
-          walletAddress: address,
-          signature: uint8ToBase64(signature),
-          nonce: challenge.nonce,
-          attempt: run.id,
-        })
-      )
-        throw new Error('send refused')
+      const verdict = signIn.requestVerdict(run, 'requestBuilderByToken', {
+        walletAddress: signIn.address,
+        signature: uint8ToBase64(signature),
+        nonce: challenge.nonce,
+        attempt: run.id,
+      })
       // 送れた後だけ立てる (送れなかった検証要求のために revoke を送ると、既存のビルダー権限まで外れる)
       run.verifySent = true
-      const ack = await ackWait
+      const ack = await verdict
       if (!current(run)) return null
-      if (!ack?.verified || !verified) throw new Error('verification unavailable')
-      clearAttempt()
-      return address
+      if (!ack?.verified || !signIn.verified) throw new Error('verification unavailable')
+      signIn.endAttempt()
+      return signIn.address
     } catch {
       fail(run)
       return null
@@ -260,9 +163,7 @@ export function createSolanaIntegration(world) {
   }
 
   const dispose = reason => {
-    if (disposed) return
-    disposed = true
-    invalidate(reason)
+    if (!signIn.dispose(reason)) return
     detachProvider()
     world.off('solana:walletStatus', onWalletStatus)
     world.off('solana:balance', publish)
@@ -276,13 +177,13 @@ export function createSolanaIntegration(world) {
     disconnect,
     invalidate,
     dispose,
-    isConnected: () => !!address,
-    isVerified: () => verified,
-    getAddress: () => address,
+    isConnected: () => !!signIn.address,
+    isVerified: () => signIn.verified,
+    getAddress: () => signIn.address,
     getTokenBalance: () => balances.get(),
     getRequiredTokenAmount: () => config.requiredTokenAmount,
     refreshBalance: () => {
-      if (verified && world.entities.player?.data.rank < Ranks.BUILDER) send('requestBuilderRecheck', {})
+      if (signIn.verified && world.entities.player?.data.rank < Ranks.BUILDER) send('requestBuilderRecheck', {})
       return balances.get({ refresh: true })
     },
   }

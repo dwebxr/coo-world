@@ -1870,8 +1870,8 @@ function Players({ world, hidden }) {
                     onPointerEnter={() =>
                       setHint(
                         player.isBuilder()
-                          ? 'Player is not a builder. Click to allow building.'
-                          : 'Player is a builder. Click to revoke.'
+                          ? 'Player is a builder. Click to revoke.'
+                          : 'Player is not a builder. Click to allow building.'
                       )
                     }
                     onPointerLeave={() => setHint(null)}

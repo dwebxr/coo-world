@@ -10,13 +10,11 @@ import {
   tipUnknownOutcome,
   writeTipMarker,
 } from '../core/extras/tipOutcome'
+import { createWalletSignIn } from './walletSignIn'
 
 // EVM ウォレット (EIP-1193 / EIP-6963) の所有証明。依存ライブラリなし。
-// 流れと世代管理は solana-integration.js と同じ。状態は Solana と独立で、ビルド権限には関与しない
+// 流れと世代管理は solana-integration.js と同じ (walletSignIn.js)。状態は Solana と独立で、ビルド権限には関与しない
 
-// nonce / 検証結果を待つ上限 (サーバーのクールダウンは 5 秒)
-const NONCE_WAIT_MS = 15000
-const ACK_WAIT_MS = 15000
 const INTENT_WAIT_MS = 10000
 // How long the "not confirming" step's answer can act on the intent it was shown for: 5 minutes of time elapsed
 // in this page since the intent arrived (performance.now(), which a change of the wall clock does not move). The
@@ -56,9 +54,9 @@ const buildConfig = () => {
 }
 
 // personal_sign には UTF-8 の 16 進表現を渡す (ウォレットは復号して全文を表示する)
-const utf8ToHex = text => {
+const bytesToHex = bytes => {
   let hex = '0x'
-  for (const byte of new TextEncoder().encode(text)) hex += byte.toString(16).padStart(2, '0')
+  for (const byte of bytes) hex += byte.toString(16).padStart(2, '0')
   return hex
 }
 
@@ -98,14 +96,13 @@ export function createEvmIntegration(
   // read on each use: reading localStorage can itself throw (every use is inside tipOutcome.js's try)
   const markerStorage = tipStorage ?? (() => win.localStorage)
   const discovered = new Map()
-  let generation = 0
-  let nextAttempt = 0
-  let active = null
+  // 接続の試行と検証の状態
+  const signIn = createWalletSignIn(world, {
+    nonceEvent: 'evm:nonce',
+    noncePacket: { name: 'requestEvmNonce', addressField: 'address' },
+  })
+  const { current, send, invalidate } = signIn
   let provider = null
-  let disposed = false
-  let status = 'disconnected'
-  let address = null
-  let verified = false
   // 最後に選ばれたウォレット。パネルが作り直されても再署名は同じウォレットで行う
   let selectedId = null
   let nextIntent = 0
@@ -120,31 +117,8 @@ export function createEvmIntegration(
   // app scheme of its own. Cleared by a new pairing link, and by Copy link or the QR (another wallet may take it)
   let walletConnectChoice = null
 
-  const getState = () => ({ status, address, verified })
+  const getState = () => ({ status: signIn.status, address: signIn.address, verified: signIn.verified })
   const publish = () => world.emit('evm:state', getState())
-  const current = run => !disposed && !world.fatalError && active === run && generation === run.generation
-  const send = (name, data) => {
-    try {
-      return world.network.send(name, data) === true
-    } catch {
-      return false
-    }
-  }
-  const clearAttempt = () => {
-    if (!active) return
-    for (const cleanup of active.cleanups) cleanup()
-    active.cleanups.clear()
-    active = null
-  }
-
-  // プロバイダーを待つ前に必ず同期で無効化する
-  const invalidate = reason => {
-    generation++
-    clearAttempt()
-    verified = false
-    if (reason !== 'attempt' && reason !== 'failure') address = null
-    status = address ? 'unverified' : 'disconnected'
-  }
 
   const setWalletConnectStatus = value => {
     walletConnectStatus = value ?? null
@@ -162,7 +136,6 @@ export function createEvmIntegration(
       setWalletConnectStatus({ state: 'idle' })
     }
     invalidate('failure')
-    status = address ? 'unverified' : 'disconnected'
     // サーバーとの試行を始めていたら取り下げる。検証結果が待ち時間の後に届いた場合でも、
     // サーバーだけが検証済みのまま残らない (失敗済みならサーバー側は何もしない)
     if (run.id) send('revokeEvmWallet', {})
@@ -175,7 +148,7 @@ export function createEvmIntegration(
     const detail = event?.detail
     const info = detail?.info
     const announced = detail?.provider
-    if (disposed || !info || typeof info.uuid !== 'string' || !info.uuid || info.uuid.length > 128) return
+    if (signIn.disposed || !info || typeof info.uuid !== 'string' || !info.uuid || info.uuid.length > 128) return
     if (typeof announced?.request !== 'function') return
     const known = discovered.get(info.uuid)
     // 既知の uuid の名乗り直しはすべて無視する (最初の紐付けを固定する)。同じ provider なら何も変わらず、
@@ -265,97 +238,33 @@ export function createEvmIntegration(
     return null
   }
 
-  // クールダウンの再送を含め、nonce 待ちは合計 15 秒まで
-  const waitForNonce = run =>
-    new Promise(resolve => {
-      let retried = false
-      let retryTimer
-      const finish = value => {
-        clearTimeout(timer)
-        clearTimeout(retryTimer)
-        world.off('evm:nonce', onNonce)
-        run.cleanups.delete(cancel)
-        resolve(value)
-      }
-      const cancel = () => finish(null)
-      const onNonce = data => {
-        if (!current(run) || data?.attempt !== run.id) return
-        if ('retryAfterMs' in data) {
-          if (retried || !Number.isFinite(data.retryAfterMs) || data.retryAfterMs <= 0 || data.retryAfterMs > 5000) {
-            return finish(null)
-          }
-          retried = true
-          retryTimer = setTimeout(() => {
-            if (!current(run) || !send('requestEvmNonce', { address, attempt: run.id })) finish(null)
-          }, data.retryAfterMs)
-          return
-        }
-        if (
-          typeof data.nonce !== 'string' ||
-          data.nonce.length !== 64 ||
-          !/^[a-f0-9]{64}$/.test(data.nonce) ||
-          typeof data.message !== 'string'
-        ) {
-          return finish(null)
-        }
-        const length = new TextEncoder().encode(data.message).length
-        if (!length || length > 1024) return finish(null)
-        finish({ nonce: data.nonce, message: data.message })
-      }
-      const timer = setTimeout(cancel, NONCE_WAIT_MS)
-      run.cleanups.add(cancel)
-      world.on('evm:nonce', onNonce)
-    })
-
-  const waitForAck = run =>
-    new Promise(resolve => {
-      const finish = value => {
-        clearTimeout(timer)
-        run.ack = null
-        run.cleanups.delete(cancel)
-        resolve(value)
-      }
-      const cancel = () => finish(null)
-      const timer = setTimeout(cancel, ACK_WAIT_MS)
-      run.ack = finish
-      run.cleanups.add(cancel)
-    })
-
   // このゲートを通った status だけが状態を変える
   const onWalletStatus = data => {
-    if (disposed || world.fatalError || typeof data?.verified !== 'boolean') return
-    if (Object.prototype.hasOwnProperty.call(data, 'attempt')) {
-      if (!Number.isInteger(data.attempt) || data.attempt < 1 || data.attempt > 0x7fffffff) return
-      if (!active || !current(active) || data.attempt !== active.id) return
-      // サーバーは EIP-55、ウォレットは小文字のことが多い。大文字小文字を無視して比べる
-      if (data.verified && !sameEvmAddress(data.wallet, address)) return
-      if (!data.verified && typeof data.reason === 'string') active.reason = data.reason
-    } else if (data.verified) {
-      return
-    }
-    verified = data.verified
-    if (verified) {
+    // サーバーは EIP-55、ウォレットは小文字のことが多い。大文字小文字を無視して比べる
+    if (!signIn.accepts(data, wallet => sameEvmAddress(wallet, signIn.address))) return
+    signIn.setVerified(data.verified)
+    if (data.verified) {
       // 表示はサーバーが付けたチェックサム形にそろえる
-      address = data.wallet
-      status = 'verified'
+      signIn.address = data.wallet
       if (typeof data.confirmsTips === 'boolean') tipsConfirmed = data.confirmsTips
-    } else if (!active || status === 'verified') {
-      status = address ? 'unverified' : 'disconnected'
+    } else if (Object.prototype.hasOwnProperty.call(data, 'attempt') && typeof data.reason === 'string') {
+      signIn.active.reason = data.reason
     }
-    active?.ack?.(data)
+    signIn.answerVerdict(data)
     publish()
   }
 
   const onAccountsChanged = accounts => {
-    if (disposed || !provider) return
+    if (signIn.disposed || !provider) return
     const next = Array.isArray(accounts) ? accounts[0] : undefined
     // アカウント取得中の通知は覚えておき、取得結果と食い違えば (取り消しの空配列を含む) その試行をやめる
-    if (!address) {
-      if (active && current(active) && active.id === null) active.accountEvent = isEvmAddress(next) ? next : null
+    if (!signIn.address) {
+      const run = signIn.active
+      if (run && current(run) && run.id === null) run.accountEvent = isEvmAddress(next) ? next : null
       return
     }
     // 接続直後に同じアカウントで通知するウォレットがある
-    if (sameEvmAddress(next, address)) return
+    if (sameEvmAddress(next, signIn.address)) return
     localDisconnect()
     publish()
     world.emit('toast', 'Wallet account changed. Reconnect and sign again.')
@@ -394,11 +303,12 @@ export function createEvmIntegration(
   }
 
   const connect = async providerId => {
-    if (disposed || world.fatalError) return null
-    invalidate('attempt')
-    const run = { generation, id: null, cleanups: new Set(), reason: null, accountEvent: undefined }
-    active = run
-    status = 'connecting'
+    if (!signIn.usable()) return null
+    const run = signIn.begin()
+    // why the server refused
+    run.reason = null
+    // the account in the wallet's own event while it was asked for one; null: the event had none. undefined: no event
+    run.accountEvent = undefined
     publish()
     try {
       detachProvider()
@@ -424,34 +334,31 @@ export function createEvmIntegration(
       const accounts = await chosen.request({ method: 'eth_requestAccounts' })
       if (!current(run)) return null
       const account = Array.isArray(accounts) ? accounts[0] : null
-      if (!isEvmAddress(account) || nextAttempt === 0x7fffffff) throw new Error('invalid wallet attempt')
+      if (!isEvmAddress(account)) throw new Error('invalid wallet address')
       if (run.accountEvent !== undefined && !sameEvmAddress(run.accountEvent, account)) {
         throw new Error('account changed while connecting')
       }
-      address = account
-      run.id = ++nextAttempt
-      status = 'signing'
+      signIn.setAccount(run, account)
       publish()
-      const nonceWait = waitForNonce(run)
-      if (!send('requestEvmNonce', { address, attempt: run.id })) throw new Error('send refused')
-      const challenge = await nonceWait
+      const challenge = await signIn.requestNonce(run)
       if (!current(run)) return null
       if (!challenge) throw new Error('nonce unavailable')
       const signature = await chosen.request({
         method: 'personal_sign',
-        params: [utf8ToHex(challenge.message), account],
+        params: [bytesToHex(challenge.bytes), account],
       })
       if (!current(run)) return null
       if (!isEvmSigninSignature(signature)) throw new Error('invalid signature')
-      const ackWait = waitForAck(run)
-      if (!send('requestEvmVerify', { address: account, signature, nonce: challenge.nonce, attempt: run.id })) {
-        throw new Error('send refused')
-      }
-      const ack = await ackWait
+      const ack = await signIn.requestVerdict(run, 'requestEvmVerify', {
+        address: account,
+        signature,
+        nonce: challenge.nonce,
+        attempt: run.id,
+      })
       if (!current(run)) return null
-      if (!ack?.verified || !verified) throw new Error('verification unavailable')
-      clearAttempt()
-      return address
+      if (!ack?.verified || !signIn.verified) throw new Error('verification unavailable')
+      signIn.endAttempt()
+      return signIn.address
     } catch (error) {
       fail(run, error)
       return null
@@ -459,7 +366,7 @@ export function createEvmIntegration(
   }
 
   const setReceiveTips = enabled => {
-    if (disposed || !verified || !config.tipTokens.length || typeof enabled !== 'boolean') return false
+    if (signIn.disposed || !signIn.verified || !config.tipTokens.length || typeof enabled !== 'boolean') return false
     return send('setEvmTipReceive', { enabled })
   }
 
@@ -526,8 +433,8 @@ export function createEvmIntegration(
   // as `intent_expired`, with nothing asked of the wallet either. The send without that step goes on at once and
   // has no such check.
   const tip = async ({ playerId, token, amount, onIntent, unconfirmedShown = false, onUnconfirmed } = {}) => {
-    if (disposed || world.fatalError) return { ok: false, reason: 'unavailable' }
-    if (!verified || !address || !provider) return { ok: false, reason: 'not_verified' }
+    if (!signIn.usable()) return { ok: false, reason: 'unavailable' }
+    if (!signIn.verified || !signIn.address || !provider) return { ok: false, reason: 'not_verified' }
     if (tipping) return { ok: false, reason: 'busy' }
     const info = config.tipTokens.find(entry => entry.symbol === token)
     if (!info || typeof playerId !== 'string') return { ok: false, reason: 'bad_token' }
@@ -538,11 +445,11 @@ export function createEvmIntegration(
       return { ok: false, reason: tipAmountReason(error) }
     }
     tipping = true
-    const startedAt = generation
+    const startedAt = signIn.generation
     const wallet = provider
-    const from = address
+    const from = signIn.address
     const stillCurrent = () =>
-      !disposed && !world.fatalError && verified && generation === startedAt && provider === wallet
+      signIn.usable() && signIn.verified && signIn.generation === startedAt && provider === wallet
     // 自分の切替の通知が遅れて届くウォレットもあるので、目的のチェーン以外への変更だけを数える
     let chainMoved = false
     const onChainChanged = next => {
@@ -698,7 +605,7 @@ export function createEvmIntegration(
   // 確認できなかった投げゼニを 1 回だけ報告し直す (サーバー側も 1 回まで)
   const rechecked = new Set()
   const recheckTip = (ticket, txHash) => {
-    if (disposed || !isTipTicket(ticket) || !isTxHash(txHash) || rechecked.has(ticket)) return false
+    if (signIn.disposed || !isTipTicket(ticket) || !isTxHash(txHash) || rechecked.has(ticket)) return false
     if (rechecked.size >= 64) rechecked.clear()
     rechecked.add(ticket)
     return send('evmTip', { ticket, txHash })
@@ -706,13 +613,13 @@ export function createEvmIntegration(
 
   // the panel's Cancel while WalletConnect waits for the wallet: stop this attempt, without a toast
   const cancelConnect = () => {
-    if (disposed || !active || !current(active)) return false
-    const run = active
+    const run = signIn.active
+    if (!run || !current(run)) return false
     invalidate('attempt')
     // given up while signing: withdraw the server attempt too, as a failure would. The wallet stays attached
     // then (as after a failure), so Sign uses it again and Disconnect ends its session.
     if (run.id) send('revokeEvmWallet', {})
-    if (!address) detachProvider()
+    if (!signIn.address) detachProvider()
     setWalletConnectStatus({ state: 'idle' })
     publish()
     return true
@@ -735,9 +642,7 @@ export function createEvmIntegration(
   }
 
   const dispose = reason => {
-    if (disposed) return
-    disposed = true
-    invalidate(reason)
+    if (!signIn.dispose(reason)) return
     detachProvider()
     world.off('evm:walletStatus', onWalletStatus)
     world.off('evm:tipStatus', onTipStatus)
@@ -779,9 +684,9 @@ export function createEvmIntegration(
     getWalletConnectRedirect,
     setWalletConnectChoice,
     dispose,
-    isConnected: () => !!address,
-    isVerified: () => verified,
-    getAddress: () => address,
+    isConnected: () => !!signIn.address,
+    isVerified: () => signIn.verified,
+    getAddress: () => signIn.address,
   }
   return world.evm
 }

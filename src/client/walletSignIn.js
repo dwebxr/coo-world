@@ -4,8 +4,8 @@
 //
 // The rest is left to the integration that uses this: the wallet and its events, the signature, when the server is
 // told to forget the wallet, what the player is told and when the state is announced. It reads the fields of `signIn`
-// and changes them through the functions; only `status` and `address` it may also set itself, right after one of them,
-// where it shows something else.
+// and changes them through the functions, with two exceptions: Solana sets the `status` after a failure, and EVM the
+// `address` of a verified wallet, as the server writes it.
 
 // the nonce's time includes the one retry after the server's cooldown (5 s)
 const NONCE_WAIT_MS = 15000

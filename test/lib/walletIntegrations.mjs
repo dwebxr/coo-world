@@ -50,6 +50,7 @@ export const loadEvmIntegration = context =>
     isAppScheme,
     sameHost,
     ...tipOutcome,
+    createWalletSignIn: loadWalletSignIn(context),
     ...context,
   })
 

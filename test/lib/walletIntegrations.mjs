@@ -22,8 +22,16 @@ import { WALLET_LINKS, isAppScheme, sameHost } from '../../src/core/extras/walle
 import * as tipOutcome from '../../src/core/extras/tipOutcome.js'
 import { clientWorld, loadClient } from './clientHarness.mjs'
 
+// what the integrations share, with the same timers as the integration
+const loadWalletSignIn = context => loadClient('client/walletSignIn.js', 'createWalletSignIn', context)
+
 export const loadSolanaIntegration = context =>
-  loadClient('client/solana-integration.js', 'createSolanaIntegration', { PublicKey, Ranks, ...context })
+  loadClient('client/solana-integration.js', 'createSolanaIntegration', {
+    PublicKey,
+    Ranks,
+    createWalletSignIn: loadWalletSignIn(context),
+    ...context,
+  })
 
 export const loadEvmIntegration = context =>
   loadClient('client/evm-integration.js', 'createEvmIntegration', {

@@ -20,6 +20,23 @@ const MISSING_AVATAR = 'asset://does-not-exist.vrm'
 // a URL that parses, and that as an unquoted url(...) ends the declaration and adds rules of its own
 const HOSTILE_IMAGE = `http://localhost:${PORT}/no-image.png);}body{display:none}.e2e-injected{color:red}.x{background:url(http://localhost:${PORT}/x.png`
 
+// what a page that does not get past its loading screen is waiting for
+const loadingState = page =>
+  Promise.race([
+    page.evaluate(() => {
+      const { loader, network, entities, graphics } = window.world
+      return JSON.stringify({
+        socket: network.ws?.readyState,
+        snapshot: !!network.id,
+        preloading: !!loader.preloader,
+        pending: [...loader.promises].filter(([, promise]) => loader.pending.has(promise)).map(([key]) => key),
+        player: !!entities.player,
+        renders: graphics.renderer?.info.render.frame,
+      })
+    }),
+    sleep(10000).then(() => 'the page does not answer'),
+  ]).catch(error => `the page cannot be asked: ${error.message}`)
+
 let server
 let browser
 let opened
@@ -251,6 +268,9 @@ try {
       await route.continue().catch(() => {})
     })
     try {
+      // The first world goes on, but is not drawn while the new visitor loads: on a machine without a GPU, drawing it all
+      // the while made the second page take about four times as long.
+      await page.evaluate(() => (window.world.graphics.render = () => {}))
       await second.goto(server.url, { waitUntil: 'domcontentloaded' })
       await waitUntil(() => held, { timeout: 120000, message: 'the idle emote to be asked for (held)' })
       const drawn = await second
@@ -268,10 +288,16 @@ try {
           await second.evaluate(() => window.__loadingImages)
         )}`
       )
-      // until the loading screen has gone
-      await second.waitForFunction(() => !document.querySelector('.loading-image'), null, {
-        timeout: 180000 * TIMEOUT_SCALE,
-      })
+      // until the loading screen has gone (asked by the clock: a page that gets no frames answers too)
+      await second
+        .waitForFunction(() => !document.querySelector('.loading-image'), null, {
+          timeout: 180000 * TIMEOUT_SCALE,
+          polling: 200,
+        })
+        .catch(async error => {
+          if (error.name !== 'TimeoutError') throw error
+          throw new Error(`the loading screen stayed: ${await loadingState(second)}`)
+        })
       const state = await second.evaluate(() => {
         const injected = []
         for (const sheet of document.styleSheets) {
@@ -312,6 +338,8 @@ try {
     } finally {
       release()
       await context.close().catch(() => {})
+      // the class's own render again
+      await page.evaluate(() => delete window.world.graphics.render).catch(() => {})
     }
   })
 

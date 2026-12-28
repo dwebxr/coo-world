@@ -15,20 +15,24 @@ const CLIENT = `
   export * from './src/core/extras/playerRanks'
 `
 export let client
-let ownIcons // the path an icon of ours draws -> its name
+let ownIcons // the paths an icon of ours draws -> its name
 
-// Asked for before the tests of a file. `touch`: on a phone or a tablet
-export async function loadSidebar({ touch = false } = {}) {
-  client = await mountClient(CLIENT, { touch })
+// Asked for before the tests of a file. `touch`: on a phone or a tablet. `also`: more of the client's modules, and
+// `moreIcons` when they draw icons that are not in Icons.js
+export async function loadSidebar({ touch = false, also = '' } = {}) {
+  client = await mountClient(CLIENT + also, { touch })
   ownIcons = new Map()
-  for (const [name, Icon] of Object.entries(client.Icons)) {
+  for (const [name, Icon] of Object.entries({ ...client.Icons, ...client.moreIcons })) {
     const icon = await client.mount(Icon)
     ownIcons.set(pathOf(icon.box), name)
     await icon.unmount()
   }
 }
 
-const pathOf = node => findAll(node, e => e.nodeName === 'PATH')[0].attributes.d
+const pathOf = node =>
+  findAll(node, e => e.nodeName === 'PATH')
+    .map(path => path.attributes.d)
+    .join(' ')
 
 // --- what is on the page ---
 

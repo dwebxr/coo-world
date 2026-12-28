@@ -1,7 +1,9 @@
 // Client components mounted by the real react-dom, in Node: effects run, a state that is set is drawn, unmounting
-// cleans up. The page is a stand-in with just what react-dom asks of one. It has no layout, no styles, no focus and no
-// parsing, and a browser's own behaviour (a label's click reaching its input, say) does not happen: what depends on
-// those is for test/e2e.
+// cleans up. The page is a stand-in with just what react-dom asks of one. It has no layout, no styles and no parsing,
+// the focus moves only where the client puts it, and a browser's own behaviour (a label's click reaching its input,
+// say) does not happen: what depends on those is for test/e2e.
+// An assertion is given what is read from an element, never the element: one that fails would write out all that the
+// element hangs on to, which is the whole page and React's side of it, until the memory is used up.
 import { setImmediate as turn } from 'node:timers/promises'
 
 import { bundleClient } from './renderHarness.mjs'
@@ -53,6 +55,10 @@ class PageNode {
   }
 
   removeChild(child) {
+    // an element that goes takes the focus with it
+    for (let at = this.ownerDocument.activeElement; at; at = at.parentNode) {
+      if (at === child) this.ownerDocument.activeElement = null
+    }
     this.childNodes.splice(this.childNodes.indexOf(child), 1)
     child.parentNode = null
     return child
@@ -125,12 +131,33 @@ class PageElement extends PageNode {
     return { left: 0, top: 0, right: 0, bottom: 0, width: 0, height: 0 }
   }
 
-  blur() {}
+  // without a layout
+  offsetHeight = 0
+  scroll() {}
+
+  focus() {
+    const { activeElement } = this.ownerDocument
+    if (activeElement === this) return
+    activeElement?.blur()
+    this.ownerDocument.activeElement = this
+    send(this, 'focusin')
+  }
+
+  blur() {
+    if (this.ownerDocument.activeElement !== this) return
+    this.ownerDocument.activeElement = null
+    send(this, 'focusout')
+  }
 
   click() {}
 }
 
-class PageTextarea extends PageElement {
+class PageInput extends PageElement {
+  selectionStart = 0
+  selectionEnd = 0
+}
+
+class PageTextarea extends PageInput {
   value = ''
 
   set defaultValue(text) {
@@ -140,11 +167,13 @@ class PageTextarea extends PageElement {
 
 function makeDocument() {
   const document = new PageNode(null, 9, '#document')
-  document.createElement = name => new (name === 'textarea' ? PageTextarea : PageElement)(document, name)
+  const elements = { input: PageInput, textarea: PageTextarea }
+  document.createElement = name => new (elements[name] ?? PageElement)(document, name)
   document.createElementNS = (namespace, name) => new PageElement(document, name, namespace)
   document.createTextNode = text => new PageText(document, text)
   // react-dom listens for `input` where the document has this
   document.oninput = null
+  document.activeElement = null
   // asked only for style sheets that are there already
   document.querySelector = () => null
   document.querySelectorAll = () => []
@@ -194,20 +223,34 @@ export async function mountClient(contents, { touch = false } = {}) {
     return result
   }
 
-  // draws the component -> its `box` on the page, `draw(props)` with other props, `unmount()`
+  // draws the component -> its `box` on the page, `draw(props)` with other props, `unmount()`. One that fails to draw
+  // is taken off the page again
+  const mounted = new Set()
   async function mount(component, props) {
     const box = document.body.appendChild(document.createElement('div'))
     const root = client.createRoot(box, { onCaughtError: onError, onUncaughtError: onError })
     const draw = props => act(() => root.render(client.createElement(component, props)))
     const unmount = async () => {
+      mounted.delete(unmount)
       await act(() => root.unmount())
       document.body.removeChild(box)
     }
-    await draw(props)
+    mounted.add(unmount)
+    try {
+      await draw(props)
+    } catch (error) {
+      await unmount()
+      throw error
+    }
     return { box, draw, unmount }
   }
 
-  return { ...client, act, mount }
+  // for afterEach: what a test left on the page, also one that failed half way
+  async function unmountAll() {
+    for (const unmount of mounted) await unmount()
+  }
+
+  return { ...client, act, mount, unmountAll }
 }
 
 // the elements inside `node` that pass the test, in the order of the page

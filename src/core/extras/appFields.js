@@ -1,5 +1,5 @@
 // app.configure(fields): the script's field list is copied into plain host objects through an explicit
-// schema, and only the copy reaches the builder sidebar (Sidebar.js AppFields/AppField, Fields.js).
+// schema, and only the copy reaches the builder sidebar (SidebarAppFields.js, Fields.js).
 // Every script property is read once (a getter or Proxy trap cannot answer differently later), text becomes a
 // host string (see scriptText.js), numbers must be numbers, `initial` and option values are JSON copies, and
 // anything not listed below is dropped. A button's `onClick` stays a function: the sidebar calls it through

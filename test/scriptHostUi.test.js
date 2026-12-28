@@ -13,7 +13,7 @@ let ui
 before(async () => {
   ui = await bundleClient(`
     export { Actions, Message } from './src/client/components/CoreUI'
-    export { AppFields } from './src/client/components/Sidebar'
+    export { AppFields } from './src/client/components/SidebarAppFields'
     export * as Fields from './src/client/components/Fields'
     export { HintProvider } from './src/client/components/Hint'
     export { ClientControls } from './src/core/systems/ClientControls'

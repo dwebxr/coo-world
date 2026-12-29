@@ -1,5 +1,5 @@
-// The touch chat line (MiniMessages, CoreUI.js) when the chat is cleared (UI-07). A builder's `/chat clear` reaches
-// every client as `chatCleared` (ServerNetwork → ClientNetwork.onChatCleared → Chat.clear), and Chat hands each
+// The touch chat line (MiniMessages, CoreUIMessages.js) when the chat is cleared (UI-07). A builder's `/chat clear`
+// reaches every client as `chatCleared` (ServerNetwork → ClientNetwork.onChatCleared → Chat.clear), and Chat hands each
 // listener the empty list. MiniMessages, shown on a touch device while the chat is closed, read the last line's
 // `fromId` from it and threw: the client's packet queue logged the TypeError, and the line it was showing stayed until
 // its 4 s timer, where the full chat empties at once. Run here: the real ClientNetwork (its packet queue), the real
@@ -42,11 +42,11 @@ const line = (id, fromId, body) => ({
   createdAt: '2026-01-01T00:00:00Z',
 })
 
-// MiniMessages from CoreUI.js. A state set by a listener or a timer is drawn by the next render(), as React would
-// schedule it. Timers run on a clock of the test's own: each keeps the delay it was asked for, advance() moves the
+// MiniMessages from CoreUIMessages.js. A state set by a listener or a timer is drawn by the next render(), as React
+// would schedule it. Timers run on a clock of the test's own: each keeps the delay it was asked for, advance() moves the
 // time and runs the callbacks that are due (in the order they are due, drawing after each), and clearTimeout cancels.
 function mountMiniMessages(world) {
-  const source = fs.readFileSync(new URL('../src/client/components/CoreUI.js', import.meta.url), 'utf8')
+  const source = fs.readFileSync(new URL('../src/client/components/CoreUIMessages.js', import.meta.url), 'utf8')
   const code = transformSync(source.replace(/^import[\s\S]*?from ['"][^'"]+['"]\n/gm, '').replace(/^export /gm, ''), {
     loader: 'jsx',
     jsxFactory: 'element',
@@ -158,7 +158,7 @@ test('a cleared chat: the touch chat line throws nothing and goes, as the full c
   assert.equal(world.chat.listeners.size, 0)
 })
 
-// the line goes after 4 s (CoreUI.js: setTimeout(…, 4000)), counted from when it was shown
+// the line goes after 4 s (CoreUIMessages.js: setTimeout(…, 4000)), counted from when it was shown
 test('the touch chat line goes when its 4 s are up and not before, and a newer line starts its time again', () => {
   const world = chatWorld()
   const mini = mountMiniMessages(world)

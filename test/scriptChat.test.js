@@ -17,7 +17,7 @@ const net = await loadNetwork()
 
 let ui
 before(async () => {
-  ui = await bundleClient(`export { Message } from './src/client/components/CoreUI'`)
+  ui = await bundleClient(`export { Message } from './src/client/components/CoreUIMessages'`)
 })
 
 // a client world with the real Chat and Apps systems, a player 'alice' whose bubble and chat events are recorded

@@ -10,7 +10,7 @@
 //    folder. Started again, every script runs but those on the list, and the log names their apps. What was changed
 //    just before the end, and not saved yet, is there.
 // 3. A script on the list that is replaced runs again. A script that is busy for less than the limit is left alone.
-// 4. The server hangs with no app's script in it: it ends too, and it is counted. After the third in a row
+// 4. The server hangs with no app's script in it: it ends too, and it is counted. After the third in a day
 //    a start runs no app script; a clean stop later, the next one tries again.
 import { createHash } from 'node:crypto'
 import fs from 'node:fs'
@@ -169,13 +169,15 @@ try {
   await must('a server that hangs with no script to name ends too, and it is counted', async () => {
     await server.stop()
     // (two of the three it takes, as two ends like this one leave them)
-    fs.writeFileSync(path.join(worldDir, 'script-watchdog.json'), JSON.stringify({ version: 1, unidentified: 2 }))
+    const unidentified = [20, 10].map(hours => new Date(Date.now() - hours * 60 * 60 * 1000).toISOString())
+    fs.writeFileSync(path.join(worldDir, 'script-watchdog.json'), JSON.stringify({ version: 1, unidentified }))
     await start({}, { preload: fileURLToPath(new URL('./lib/hang-on-signal.js', import.meta.url)) })
     server.child.kill('SIGUSR2')
     await ended(LIMIT_S * 4 + 20)
     eq(server.exited, 1, 'the exit code')
     eq(listed().length, LOOPS.length, 'scripts on the list')
     ok(server.out.includes('no app script could be named'), 'the reason in the log')
+    ok(server.out.includes('3 such ends within a day'), 'how many there were')
   })
 
   await must('after the third, a start runs no app script; after a clean stop the next one does', async () => {

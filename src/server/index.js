@@ -201,7 +201,7 @@ const storage = new Storage(storageFile, { limits: storageLimits })
 // still ends the start-up)
 const world = createServerWorld()
 // Before world.init, which builds the apps: which of their scripts run here. None with DISABLE_SERVER_SCRIPTS, or when
-// the watchdog had to end the last starts and could not say why; else not those it stopped.
+// the watchdog had to end the server several times and could not say why; else not those it stopped.
 world.scriptWatchdog = createScriptWatchdog({
   worldDir,
   seconds: scriptWatchdogConfig.seconds,

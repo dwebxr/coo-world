@@ -511,12 +511,33 @@ test('add: a click adds the app to the world, and selects it a moment later', as
 
 // --- the players ---
 
-test('players: everyone in the order the world has them, with the buttons the looker may use', async () => {
-  // (when each came, `enteredAt`, plays no part)
+test('players: everyone in the order they came, whatever order the world has them in', async () => {
+  const at = enteredAt => ({ data: { enteredAt } })
+  const world = makeWorld({
+    others: [
+      ['ann', ADMIN, at(300)],
+      ['bob', BUILDER, at(1000)],
+      ['cat', VISITOR, at(20)],
+      // the same moment: as the world has them
+      ['eve', VISITOR, at(300)],
+    ],
+  })
+  world.entities.player.data.enteredAt = 400
+  const view = await open(world, 'players')
+  const names = () => byClass(view.box, 'players-name').map(name => lines(name)[0])
+  assert.deepEqual(names(), ['Cat', 'Ann', 'Eve', 'Me', 'Bob'])
+  // whoever comes later has their place too
+  const dan = world.join('dan', VISITOR, at(350))
+  await client.act(() => world.entities.emit('added', dan))
+  assert.deepEqual(names(), ['Cat', 'Ann', 'Eve', 'Dan', 'Me', 'Bob'])
+  await view.unmount()
+})
+
+test('players: everyone with the buttons the looker may use', async () => {
   const others = [
-    ['ann', ADMIN, { data: { enteredAt: 3 } }],
-    ['bob', BUILDER, { data: { enteredAt: 2 } }],
-    ['cat', VISITOR, { data: { enteredAt: 1 }, speaking: true }],
+    ['ann', ADMIN],
+    ['bob', BUILDER],
+    ['cat', VISITOR, { speaking: true }],
   ]
   for (const [who, shown] of [
     [{ me: VISITOR }, ['Me', 'Ann', 'Bob (MicOffIcon)', 'Cat (volume2)']],

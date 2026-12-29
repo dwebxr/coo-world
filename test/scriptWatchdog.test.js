@@ -11,7 +11,7 @@ import os from 'node:os'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { SHARED, STATE, createHangWatch } from '../src/server/scriptHang.js'
-import { COUNT_FILE, STOPS_FILE, addStop, readCount, readStops, writeCount } from '../src/server/scriptStops.js'
+import { COUNT_FILE, STOPS_FILE, addEnd, addStop, readEnds, readStops, writeEnds } from '../src/server/scriptStops.js'
 import { createScriptWatchdog, readScriptWatchdogEnv } from '../src/server/scriptWatchdog.js'
 import { serverScriptsNote } from '../src/server/serverScripts.js'
 
@@ -210,17 +210,50 @@ test('a write that fails leaves the list as it was, and what a killed one left g
   )
 })
 
-test('the count: a missing or broken file is none', t => {
+const HOUR = 60 * 60 * 1000
+// ends without a name, so many hours ago
+const endsAgo = (dir, ...hours) => {
+  const ends = hours.map(ago => Date.now() - ago * HOUR)
+  writeEnds(dir, ends)
+  return ends
+}
+
+test('the ends without a name: a missing or broken file is none, and what cannot be a time is left out', t => {
   const dir = world(t)
-  assert.equal(readCount(dir), 0)
-  writeCount(dir, 2)
-  assert.equal(readCount(dir), 2)
-  writeCount(dir, 0)
-  assert.equal(fs.existsSync(path.join(dir, COUNT_FILE)), false)
-  for (const broken of ['', '{', '{ "unidentified": -1 }', '{ "unidentified": "3" }', '{ "unidentified": 1.5 }']) {
-    fs.writeFileSync(path.join(dir, COUNT_FILE), broken)
-    assert.equal(readCount(dir), 0, broken)
+  const file = path.join(dir, COUNT_FILE)
+  assert.deepEqual(readEnds(dir), [])
+  writeEnds(dir, [1000, 2000])
+  assert.deepEqual(readEnds(dir), [1000, 2000])
+  assert.deepEqual(JSON.parse(fs.readFileSync(file, 'utf8')).unidentified, [
+    '1970-01-01T00:00:01.000Z',
+    '1970-01-01T00:00:02.000Z',
+  ])
+  writeEnds(dir, [])
+  assert.equal(fs.existsSync(file), false)
+  for (const broken of ['', '{', 'null', '{ "unidentified": 3 }', '{ "unidentified": ["soon", 7, null] }']) {
+    fs.writeFileSync(file, broken)
+    assert.deepEqual(readEnds(dir), [], broken)
   }
+})
+
+test('one more end: those of the last day are counted with it, however long the server ran in between', t => {
+  const dir = world(t)
+  const now = Date.now()
+  const add = (...hours) => {
+    writeEnds(
+      dir,
+      hours.map(ago => now - ago * HOUR)
+    )
+    return [addEnd(dir, now), readEnds(dir).map(at => (now - at) / HOUR)]
+  }
+  assert.deepEqual(add(), [1, [0]])
+  assert.deepEqual(add(23, 11), [3, [23, 11, 0]])
+  assert.deepEqual(add(25, 11), [2, [11, 0]])
+  assert.deepEqual(add(24), [1, [0]])
+  // (a clock that was set back)
+  assert.deepEqual(add(-1, -30), [2, [-1, 0]])
+  // no more than a start asks for
+  assert.deepEqual(add(5, 4, 3, 2), [3, [3, 2, 0]])
 })
 
 const quiet = () => {
@@ -249,42 +282,69 @@ const dogOf = (worldDir, options = {}) => {
   return { dog, worker, made, log }
 }
 
-test('a start: three ends in a row without a name, and it runs no app script; the one after a clean stop is a trial', t => {
+test('a start: three ends without a name within a day, and it runs no app script', t => {
   const dir = world(t)
-  for (const [count, fallback, after] of [
-    [0, false, 0],
-    [2, false, 0],
-    [3, true, 2],
-    [4, true, 2],
+  for (const [hours, fallback] of [
+    [[], false],
+    [[2, 1], false],
+    [[3, 2, 1], true],
+    // they were within a day of each other: a later start is not another one
+    [[60, 50, 40], true],
   ]) {
-    writeCount(dir, count)
+    const ends = endsAgo(dir, ...hours)
     const { dog, made } = dogOf(dir)
-    assert.equal(dog.fallback, fallback, `after ${count}`)
+    assert.equal(dog.fallback, fallback, `after ${hours}`)
     dog.start()
     assert.equal(made.length, fallback ? 0 : 1, 'nothing to watch without scripts')
-    assert.equal(readCount(dir), count, 'the start changes nothing')
+    assert.deepEqual(readEnds(dir), ends, 'the start changes nothing')
     dog.stop()
-    assert.equal(readCount(dir), count, 'nor a stop that did not save the world')
+    assert.deepEqual(readEnds(dir), ends, 'nor a stop that did not save the world')
     dog.saved()
-    assert.equal(readCount(dir), after, `after ${count} and a clean stop`)
+    assert.equal(readEnds(dir).length, fallback ? 2 : 0, `after ${hours} and a clean stop`)
   }
+})
+
+test('the start after a clean stop of one without scripts is a trial, for a day', t => {
+  const dir = world(t)
+  endsAgo(dir, 60, 50, 40)
+  const { dog } = dogOf(dir)
+  dog.start()
+  dog.stop()
+  dog.saved()
+  const stopped = Date.now()
+  assert.equal(dogOf(dir).dog.fallback, false)
+  assert.equal(addEnd(dir, stopped + 23 * HOUR), 3)
+  assert.equal(dogOf(dir).dog.fallback, true)
+  dog.saved()
+  assert.equal(addEnd(dir, stopped + 25 * HOUR), 1)
+})
+
+test('running for long does not change the count', t => {
+  const dir = world(t)
+  const ends = endsAgo(dir, 2, 1)
+  t.mock.timers.enable({ apis: ['setTimeout', 'setInterval'] })
+  const { dog, worker } = dogOf(dir)
+  dog.start()
+  t.mock.timers.tick(HOUR)
+  assert.deepEqual([worker.sent, readEnds(dir)], [[], ends])
+  dog.stop()
 })
 
 test('a start with DISABLE_SERVER_SCRIPTS watches nothing, and its clean stop ends the count', t => {
   const dir = world(t)
-  writeCount(dir, 3)
+  endsAgo(dir, 3, 2, 1)
   const { dog, made } = dogOf(dir, { scriptsDisabled: true })
   assert.equal(dog.fallback, false, 'it is off by the setting')
   dog.start()
   assert.equal(made.length, 0)
   dog.stop()
   dog.saved()
-  assert.equal(readCount(dir), 0)
+  assert.deepEqual(readEnds(dir), [])
 })
 
 test('a start with SCRIPT_WATCHDOG_S=0 looks at neither file', t => {
   const dir = world(t)
-  writeCount(dir, 3)
+  const ends = endsAgo(dir, 3, 2, 1)
   const read = t.mock.method(fs, 'readFileSync')
   const { dog, made } = dogOf(dir, { seconds: 0 })
   assert.equal(dog.fallback, false)
@@ -294,39 +354,18 @@ test('a start with SCRIPT_WATCHDOG_S=0 looks at neither file', t => {
   dog.stop()
   dog.saved()
   assert.equal(read.mock.callCount(), 0)
-  assert.equal(readCount(dir), 3)
+  assert.deepEqual(readEnds(dir), ends)
 })
 
-test('a server that has run for long enough has not failed to start', async t => {
+test('once the Worker is ending the server, a clean stop leaves its count alone', t => {
   const dir = world(t)
-  writeCount(dir, 2)
-  const { dog, worker } = dogOf(dir, { settledMs: 20 })
+  const { dog, made } = dogOf(dir)
   dog.start()
-  await new Promise(resolve => setTimeout(resolve, 60))
-  assert.deepEqual(worker.sent, [{ settled: true }], 'the Worker, which counts, is told')
-  dog.stop()
-  const alone = dogOf(dir, {
-    settledMs: 20,
-    createWorker() {
-      throw new Error('no threads')
-    },
-  })
-  alone.dog.start()
-  await new Promise(resolve => setTimeout(resolve, 60))
-  assert.equal(readCount(dir), 0, 'without one the server does it itself')
-  alone.dog.stop()
-})
-
-test('once the Worker has counted a start and is ending it, the main thread leaves the count alone', async t => {
-  const dir = world(t)
-  const { dog, made } = dogOf(dir, { settledMs: 20 })
-  dog.start()
-  writeCount(dir, 3)
+  const ends = endsAgo(dir, 2, 1, 0)
   Atomics.store(made[0].workerData.shared, SHARED.STATE, STATE.ENDING)
-  await new Promise(resolve => setTimeout(resolve, 60))
   dog.stop()
   dog.saved()
-  assert.equal(readCount(dir), 3)
+  assert.deepEqual(readEnds(dir), ends)
 })
 
 test('the calls into scripts that returned are counted by how deep they were', t => {
@@ -357,12 +396,6 @@ test('a server a debugger can attach to is not watched', async t => {
   assert.deepEqual([made.length, log.lines], [0, said], 'from the start')
   for (let i = 0; i < 100 && !later.worker.ended; i++) await new Promise(resolve => setTimeout(resolve, 50))
   assert.deepEqual([later.worker.ended, later.log.lines], [true, said], 'or from when it can')
-  // and the count of ends starts anew all the same
-  const dir = world(t)
-  writeCount(dir, 2)
-  dogOf(dir, { settledMs: 20 }).dog.start()
-  await new Promise(resolve => setTimeout(resolve, 60))
-  assert.equal(readCount(dir), 0)
 })
 
 test('a script on the list is not run, whatever its address, and said once for each app', t => {
@@ -429,7 +462,7 @@ const runChild = async (dir, ...args) => {
   clearTimeout(timer)
   assert.equal(late, false, `it did not end by itself:\n${out}`)
   const list = [...readStops(dir).stopped.values()].map(item => item.script)
-  return { end: code ?? signal, out, done: /^done$/m.test(out), list, count: readCount(dir) }
+  return { end: code ?? signal, out, done: /^done$/m.test(out), list, count: readEnds(dir).length }
 }
 // at most three at a time, each a process with a thread that never rests
 const inThrees = async (t, cases) => {
@@ -443,9 +476,11 @@ const inThrees = async (t, cases) => {
 test('the Worker on a main thread that is stuck', { concurrency: 3 }, async t => {
   const stopped = async (t, script, ...args) => {
     const dir = world(t)
-    writeCount(dir, 2)
+    const before = endsAgo(dir, 2)
     const { end, done, list, count, out } = await runChild(dir, ...args)
-    assert.deepEqual({ end, done, list, count }, { end: 1, done: false, list: [script], count: 0 }, out)
+    // (an end with a name is none of those that are counted)
+    assert.deepEqual({ end, done, list, count }, { end: 1, done: false, list: [script], count: 1 }, out)
+    assert.deepEqual(readEnds(dir), before)
     // (what a server does to keep what it has not saved, on its main thread: unsavedChanges.js)
     assert.equal(out.split(`on end in ${args[0]}\n`).length, 2, out)
     return out
@@ -479,11 +514,13 @@ test('the Worker on a main thread that is stuck', { concurrency: 3 }, async t =>
     'also when the first question about a script is refused': async t => {
       await stopped(t, 'asset://loop.js', 'loop', 'source')
     },
-    'waiting for something else: it is killed, three times, and then starts without scripts': async t => {
+    'waiting for something else: it is killed, and the third time in a day it then starts without scripts': async t => {
       const dir = world(t)
-      for (const count of [1, 2, 3]) {
+      endsAgo(dir, 30, 20)
+      for (const count of [2, 3]) {
         const got = await runChild(dir, 'silent')
         assert.deepEqual([got.end, got.done, got.list, got.count], ['SIGKILL', false, [], count], got.out)
+        assert.ok(got.out.includes(`[scripts] ${count} such ends within a day (docs/operations/recovery.md)`), got.out)
       }
       const { end, done, count, out } = await runChild(dir, 'silent')
       assert.deepEqual([end, done, count], [0, true, 2], out)

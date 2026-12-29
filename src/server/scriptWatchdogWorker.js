@@ -4,7 +4,7 @@ import fs from 'node:fs'
 import { parentPort, workerData } from 'node:worker_threads'
 import { isWrappedCode } from '../core/extras/scriptCompartment.js'
 import { DEPTHS, SHARED, STATE, createHangWatch } from './scriptHang.js'
-import { addStop, readCount, writeCount } from './scriptStops.js'
+import { addEnd, addStop } from './scriptStops.js'
 
 // The script watchdog's own thread (scriptWatchdog.js starts it and says what it is for). It keeps running while the
 // main thread is stuck, so everything it does is its own: it writes files and log lines synchronously (a Worker's
@@ -30,12 +30,7 @@ const log = line => {
   }
 }
 
-parentPort.on('message', ({ hash, script, settled }) => {
-  if (settled) {
-    // the server has run for long enough. Here, so that it cannot undo what end() counts
-    if (!ending) count(() => 0)
-    return
-  }
+parentPort.on('message', ({ hash, script }) => {
   addresses.delete(hash)
   addresses.set(hash, script)
   if (addresses.size > MAX_ADDRESSES) addresses.delete(addresses.keys().next().value)
@@ -147,18 +142,6 @@ function onResumed(on) {
   if (asked) post(on, 'Debugger.pause').catch(() => failed(on))
 }
 
-// the ends without a name that were written down in a row
-function count(next) {
-  try {
-    const now = next(readCount(worldDir))
-    writeCount(worldDir, now)
-    return now
-  } catch (err) {
-    log(`the count of ends without a name could not be written: ${String(err?.message).slice(0, 200)}`)
-    return null
-  }
-}
-
 // `hash`: the script the server is stuck in, or null; `scripts`: those on the stack with it
 function end(hash, scripts = []) {
   if (ending) return
@@ -181,8 +164,14 @@ function end(hash, scripts = []) {
   } else {
     log(`the server has not run for ${time}, and no app script could be named for it. The server ends now`)
   }
-  const now = count(before => (named ? 0 : before + 1))
-  if (now) log(`${now} such ends in a row (docs/operations/recovery.md)`)
+  if (!named) {
+    try {
+      const ends = addEnd(worldDir)
+      log(`${ends} such end${ends > 1 ? 's' : ''} within a day (docs/operations/recovery.md)`)
+    } catch (err) {
+      log(`that could not be written down: ${String(err?.message).slice(0, 200)}`)
+    }
+  }
   // (time for the main thread to keep what was not saved, on a slow disk too)
   setTimeout(() => {
     process.kill(process.pid, 'SIGKILL')

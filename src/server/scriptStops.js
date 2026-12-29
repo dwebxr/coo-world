@@ -12,9 +12,13 @@ import { removeTempFiles, writeFileAtomicSync } from './atomicWrite.js'
 // text and is what counts; `script` (its address) is for the reader. Nothing is dropped from it: each entry cost an
 // end of the server, and a script that is dropped would cost another.
 export const STOPS_FILE = 'script-stops.json'
-// { "version": 1, "unidentified": n }: how many times in a row the watchdog ended the server without a script to name.
-// It is about the server's last starts, not about the world: a backup leaves it out (scripts/lib/backupWorld.mjs).
+// { "version": 1, "unidentified": ["2026-01-02T03:04:05.678Z", ...] }: when the watchdog ended the server without a
+// script to name: the last ones, all within a day. It is about the server's last starts, not about the world: a backup
+// leaves it out (scripts/lib/backupWorld.mjs).
 export const COUNT_FILE = 'script-watchdog.json'
+// as many of them, and a start is made without scripts
+export const FALLBACK_AFTER = 3
+const DAY_MS = 24 * 60 * 60 * 1000
 
 const HASH = /^[0-9a-f]{64}$/
 
@@ -72,19 +76,30 @@ export function addStop(worldDir, entry) {
   writeFileAtomicSync(file, `${JSON.stringify({ version: 1, stopped: [...stopped.values()] }, null, 2)}\n`)
 }
 
-export function readCount(worldDir) {
+// -> when they were (ms), the latest last
+export function readEnds(worldDir) {
   try {
-    const count = JSON.parse(fs.readFileSync(path.join(worldDir, COUNT_FILE), 'utf8'))?.unidentified
-    return Number.isSafeInteger(count) && count > 0 ? count : 0
+    const ends = JSON.parse(fs.readFileSync(path.join(worldDir, COUNT_FILE), 'utf8')).unidentified
+    return ends.map(at => (typeof at === 'string' ? Date.parse(at) : NaN)).filter(Number.isFinite)
   } catch {
-    return 0
+    return []
   }
 }
 
-export function writeCount(worldDir, count) {
+export function writeEnds(worldDir, ends) {
   const file = path.join(worldDir, COUNT_FILE)
-  if (count > 0) writeFileAtomicSync(file, `${JSON.stringify({ version: 1, unidentified: count })}\n`)
+  const unidentified = ends.map(at => new Date(at).toISOString())
+  if (ends.length) writeFileAtomicSync(file, `${JSON.stringify({ version: 1, unidentified })}\n`)
   else fs.rmSync(file, { force: true })
+}
+
+// One more, now. -> how many there were within a day, this one included (FALLBACK_AFTER at most)
+export function addEnd(worldDir, now = Date.now()) {
+  // (abs: a clock that was set back leaves times to come)
+  const recent = readEnds(worldDir).filter(at => Math.abs(now - at) < DAY_MS)
+  const ends = [...recent, now].slice(-FALLBACK_AFTER)
+  writeEnds(worldDir, ends)
+  return ends.length
 }
 
 // what an end in the middle of a write left behind; for the start, before anything writes

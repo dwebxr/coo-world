@@ -3,7 +3,7 @@ import inspector from 'node:inspector'
 import { Worker } from 'node:worker_threads'
 import { wrapRawCode } from '../core/extras/scriptCompartment.js'
 import { DEPTHS, SHARED, STATE } from './scriptHang.js'
-import { STOPS_FILE, readCount, readStops, removeUnfinished, writeCount } from './scriptStops.js'
+import { FALLBACK_AFTER, STOPS_FILE, readEnds, readStops, removeUnfinished, writeEnds } from './scriptStops.js'
 
 // explicit `.js` imports only: this module is exercised directly by node:test
 
@@ -20,10 +20,10 @@ import { STOPS_FILE, readCount, readStops, removeUnfinished, writeCount } from '
 // What a start does with that:
 // - a script on the list is not run on the server (App.build asks `stops`); browsers run it still. It is the script's
 //   text that counts, wherever it is used: every copy of the app is covered, and a mended script is another one.
-// - after three ends in a row without a name, a start runs no app script at all (`fallback`, as with
-//   DISABLE_SERVER_SCRIPTS). A clean stop of that one, with the world saved, makes the next start a trial: one more such
-//   end and the one after it is without scripts again. A server that has run for ten minutes starts the count anew:
-//   what it is for is a server that does not get going.
+// - after three ends without a name within a day, however long the server ran in between, a start runs no app script at
+//   all (`fallback`, as with DISABLE_SERVER_SCRIPTS), and so does each after it until one is stopped cleanly, with the
+//   world saved. What starts next is a trial: one more such end within a day of that stop, and the start after it is
+//   without scripts again. A clean stop of any other start begins the count anew.
 //
 // The server ends on its main thread (process.exit, which the Worker has it run), so `onEnd` can keep what was not saved
 // yet (unsavedChanges.js). A thread that has not ended ten seconds later is killed; then what was not saved is lost.
@@ -31,11 +31,7 @@ import { STOPS_FILE, readCount, readStops, removeUnfinished, writeCount } from '
 export const WATCHDOG_DEFAULTS = Object.freeze({ seconds: 30 })
 const MIN_SECONDS = 5
 const MAX_SECONDS = 600
-// ends in a row without a name before a start is made without scripts
-export const FALLBACK_AFTER = 3
 const BEAT_MS = 250
-// a server that has run for this long has not failed to start
-const SETTLED_MS = 10 * 60 * 1000
 
 // SCRIPT_WATCHDOG_S: whole seconds from 5 to 600, or 0 (no watching, and the list is not looked at). Unset is 30. A
 // bad value throws at start-up rather than run with another meaning than the one written.
@@ -67,14 +63,12 @@ export function createScriptWatchdog({
   scriptsDisabled = false,
   onEnd = () => {},
   tickMs = 1000,
-  settledMs = SETTLED_MS,
   log = console,
   createWorker = (url, options) => new Worker(url, options),
 }) {
   const on = seconds > 0
   if (on) removeUnfinished(worldDir)
-  const count = on ? readCount(worldDir) : 0
-  const fallback = on && !scriptsDisabled && count >= FALLBACK_AFTER
+  const fallback = on && !scriptsDisabled && readEnds(worldDir).length >= FALLBACK_AFTER
   const watching = on && !scriptsDisabled && !fallback
   const { stopped, problem } = watching ? readStops(worldDir) : { stopped: new Map(), problem: null }
   if (problem) log.warn(`[scripts] ${STOPS_FILE} ${problem}: what it does not say is run on the server`)
@@ -85,17 +79,6 @@ export function createScriptWatchdog({
   const said = new Set() // the blueprints a line was written for
   let worker = null
   let beating = null
-  let settling = null
-
-  const countTo = n => {
-    // the Worker has counted this start already and is ending it
-    if (Atomics.load(shared, SHARED.STATE) === STATE.ENDING) return
-    try {
-      if (readCount(worldDir) !== n) writeCount(worldDir, n)
-    } catch (err) {
-      log.warn(`[scripts] the watchdog's count could not be written: ${err.message}`)
-    }
-  }
 
   // (the script that is stuck is still on the stack below this)
   const onExit = () => {
@@ -128,8 +111,6 @@ export function createScriptWatchdog({
         unwatch()
         log.warn('[scripts] the watchdog is off: a debugger can attach (--inspect)')
       }
-      settling = setTimeout(() => (worker ? worker.postMessage({ settled: true }) : countTo(0)), settledMs)
-      settling.unref()
       beating = setInterval(step, BEAT_MS)
       beating.unref()
       step()
@@ -188,14 +169,19 @@ export function createScriptWatchdog({
     // the server stops: nothing is watched from here on
     stop() {
       unwatch()
-      clearTimeout(settling)
       process.off('exit', onExit)
     },
 
     // The server has stopped in order, with the world saved. The count of ends without a name starts anew, but for a
-    // start that was made without scripts: the next one is a trial.
+    // start that was made without scripts: the next one is a trial, as if all but one had just been.
     saved() {
-      if (on) countTo(fallback ? FALLBACK_AFTER - 1 : 0)
+      // (the Worker has counted this start already and is ending it)
+      if (!on || Atomics.load(shared, SHARED.STATE) === STATE.ENDING) return
+      try {
+        writeEnds(worldDir, fallback ? Array(FALLBACK_AFTER - 1).fill(Date.now()) : [])
+      } catch (err) {
+        log.warn(`[scripts] the watchdog's count could not be written: ${err.message}`)
+      }
     },
   }
 }

@@ -10,7 +10,8 @@
 // - A removal names the player, not the connection: one that is still under way when the player comes back could put
 //   out the new connection. So the join waits for its answer (settled), or until `service` gives up on it, and one
 //   that has not begun is dropped (the voice server ends the old connection itself when the new one comes; if the
-//   join comes to nothing, the next look finds them).
+//   join comes to nothing, the next look finds them). One that is carried out later still puts the new connection out,
+//   and the player's client makes it again (ClientLiveKit.lost).
 const LOOK_MS = 15_000
 const SOON_MS = 1_000
 // how many looks follow that soon on one that found somebody

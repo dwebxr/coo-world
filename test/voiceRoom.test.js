@@ -61,7 +61,10 @@ class FakeRoom extends EventEmitter {
   }
   connect(...args) {
     this.connects.push(args)
-    return new Promise(resolve => (this.connected = resolve))
+    return new Promise((resolve, reject) => {
+      this.connected = resolve
+      this.refused = reject
+    })
   }
   // settled at once unless a test holds it (leave does not wait for it)
   disconnect() {
@@ -691,10 +694,92 @@ test('voice room: a connection that is lost for good is made once more, with a n
   assert.equal(livekit.status.connected, false)
 })
 
+test('voice room: a player in the world who is taken out of the voice room comes back into it', async t => {
+  const errors = t.mock.method(console, 'error', () => {})
+  const c = await inRoom()
+  const { room, livekit } = c
+  const { PARTICIPANT_REMOVED } = DisconnectReason
+  let asked = 0
+  c.world.network.send = name => (assert.equal(name, 'requestVoiceToken'), asked++)
+  const settle = () => new Promise(setImmediate)
+  // on their way in: the SDK says so, and then that it could not connect
+  const joining = c.world.audio.go()
+  await settle()
+  room.emit(RoomEvent.Disconnected, PARTICIPANT_REMOVED)
+  assert.deepEqual([asked, room.connects.length], [0, 1], 'the SDK is not done with the first attempt')
+  room.refused(new Error('no connection'))
+  await settle()
+  assert.equal(asked, 1)
+  livekit.onToken('second')
+  await settle()
+  assert.deepEqual(room.connects[1], ['wss://voice.example', 'second'])
+  room.connected()
+  await joining
+  assert.equal(livekit.status.connected, true)
+
+  // in it
+  room.emit(RoomEvent.Disconnected, PARTICIPANT_REMOVED)
+  assert.deepEqual([livekit.status.connected, asked], [false, 2])
+  livekit.onToken('third')
+  await settle()
+  assert.deepEqual(room.connects[2], ['wss://voice.example', 'third'])
+  assert.equal(errors.mock.callCount(), 0)
+
+  // an attempt that fails by itself is said, and not made again
+  room.refused(new Error('no connection'))
+  await settle()
+  assert.deepEqual([asked, room.connects.length, livekit.status.connected], [2, 3, false])
+  assert.equal(errors.mock.callCount(), 1)
+})
+
+test('voice room: removed on the way in: once more, and only when the attempt ended with it', async t => {
+  const errors = t.mock.method(console, 'error', () => {})
+  const settle = () => new Promise(setImmediate)
+  const attempt = async (c, ...events) => {
+    for (const [name, value] of events) c.room.emit(name, value)
+    c.room.refused(new Error('no connection'))
+    await settle()
+  }
+  const removed = [RoomEvent.Disconnected, DisconnectReason.PARTICIPANT_REMOVED]
+  const start = async () => {
+    const c = await inRoom()
+    c.asked = 0
+    c.world.network.send = () => c.asked++
+    c.world.audio.go()
+    await settle()
+    return c
+  }
+  const twice = await start()
+  await attempt(twice, removed)
+  twice.livekit.onToken('second')
+  await settle()
+  await attempt(twice, removed)
+  assert.deepEqual([twice.asked, twice.room.connects.length, errors.mock.callCount()], [1, 2, 1])
+  // (one attempt of the SDK can go to several of the voice server's regions)
+  const elsewhere = await start()
+  await attempt(elsewhere, removed, [RoomEvent.SignalConnected])
+  assert.deepEqual([elsewhere.asked, errors.mock.callCount()], [0, 2])
+})
+
+test('voice room: a kicked player who is taken out of the voice room on the way in does not come back', async t => {
+  t.mock.method(console, 'error', assert.fail)
+  const c = await inRoom()
+  const sent = []
+  c.world.network.send = name => sent.push(name)
+  const joining = c.world.audio.go()
+  await null
+  c.room.emit(RoomEvent.Disconnected, DisconnectReason.PARTICIPANT_REMOVED)
+  c.world.emit('kick', 'moderation')
+  c.room.refused(new Error('no connection'))
+  await new Promise(setImmediate)
+  assert.deepEqual([sent, c.room.connects.length], [[], 1])
+  await joining
+})
+
 test('voice room: ended by the voice server for a reason, or by leaving the world: it is not joined again', async () => {
   const sent = []
-  const { DUPLICATE_IDENTITY, PARTICIPANT_REMOVED, ROOM_DELETED, SERVER_SHUTDOWN } = DisconnectReason
-  for (const reason of [DUPLICATE_IDENTITY, PARTICIPANT_REMOVED, ROOM_DELETED, SERVER_SHUTDOWN]) {
+  const { DUPLICATE_IDENTITY, ROOM_DELETED, SERVER_SHUTDOWN } = DisconnectReason
+  for (const reason of [DUPLICATE_IDENTITY, ROOM_DELETED, SERVER_SHUTDOWN]) {
     const c = await inRoom()
     await c.enter()
     c.world.network.send = name => sent.push(name)

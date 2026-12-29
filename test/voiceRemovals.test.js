@@ -30,6 +30,8 @@ async function setUp(t, { timeout = 3 } = {}) {
     service,
     isHere: id => here.has(id),
     isJoining: id => joining.has(id),
+    // (when that changes: voiceMute.test.js)
+    permission: () => ({ canPublish: true }),
     log: line => lines.push(line),
     setTimeout: (fn, ms) => {
       const timer = { fn, ms, unref: () => (timer.unrefd = true) }

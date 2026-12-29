@@ -1,4 +1,4 @@
-import { ParticipantEvent, Room, RoomEvent, ScreenSharePresets } from 'livekit-client'
+import { DisconnectReason, ParticipantEvent, Room, RoomEvent, ScreenSharePresets } from 'livekit-client'
 import * as THREE from '../extras/three'
 
 import { System } from './System'
@@ -19,6 +19,13 @@ const LIPSYNC_MAX_DISTANCE = 20
 let lipsyncWarned = false
 // how long a new voice token is waited for
 const TOKEN_WAIT_MS = 10_000
+// what a player is told of a moderator's mute: when it comes, or they want to speak or share meanwhile, and when it ends
+const MUTED = 'You are muted. Nobody can hear you or see a screen you share.'
+const UNMUTED = 'You are no longer muted. Turn your microphone on to speak.'
+// the voice server has not been told yet that it ended
+const NOT_YET = 'You are no longer muted, but the voice server does not know yet. Try again in a moment.'
+// a script can ask for a share as often as it likes: how often the player is told why there is none
+const TELL_AGAIN_MS = 5000
 
 export class ClientLiveKit extends System {
   constructor(world) {
@@ -45,6 +52,12 @@ export class ClientLiveKit extends System {
     // which is forgotten when the voice server does not confirm the metadata so that it is written again: a
     // metadata request that timed out says nothing about what the player wants
     this.screenTargetWanted = null
+    // whether the microphone is asked for, as asked last: the same for a capture that takes long (a permission dialog)
+    this.micWanted = false
+    // whether the player was last told that they are muted
+    this.mutedTold = false
+    // when the player was last told why a share they were asked for is not started (setScreenShareTarget)
+    this.shareRefusedAt = -Infinity
     // this client is out of the world (kicked or disconnected) and so out of the voice room
     this.left = false
     // takes the voice token this client has asked for (freshToken)
@@ -69,6 +82,13 @@ export class ClientLiveKit extends System {
     // disconnect() takes a while, and the room keeps reporting tracks and metadata until it is done: what arrives
     // meanwhile must not bring back what is ended here
     if (this.room) this.stopListening()
+    this.endAll()
+    // disconnect() is async; a failure leaves nothing to do
+    Promise.resolve(this.room?.disconnect()).catch(() => {})
+  }
+
+  // not in the voice room: nothing is said or shown there
+  endAll() {
     this.voices.forEach(voice => voice.destroy())
     this.voices.clear()
     this.shares.clear()
@@ -77,8 +97,6 @@ export class ClientLiveKit extends System {
     this.status.mic = false
     this.status.screenshare = null
     this.emit('status', this.status)
-    // disconnect() is async; a failure leaves nothing to do
-    Promise.resolve(this.room?.disconnect()).catch(() => {})
   }
 
   // A player left the world (PlayerRemote.destroy): what they say and show ends here, whatever the voice room says.
@@ -140,26 +158,58 @@ export class ClientLiveKit extends System {
     this.room.on(RoomEvent.ParticipantMetadataChanged, this.onMetadataChanged)
     this.room.localParticipant.on(ParticipantEvent.IsSpeakingChanged, this.onLocalSpeaking)
     const tokenAt = this.world.network.snapshotAt ?? Date.now()
+    const tokenMuted = this.status.muted
     this.world.audio.ready(async () => {
       // audio becomes ready on the player's first touch, which may come after the world's connection has ended
       if (this.left) return
-      // A voice server that cannot be reached (or refuses the token) is said here and voice stays unconnected. It
-      // used to be an unhandled rejection: nothing awaits this callback (ClientAudio.ready, or its queue).
-      try {
-        let token = opts.token
-        if (Date.now() - tokenAt > (VOICE_TOKEN_SECONDS / 2) * 1000) {
-          token = await this.freshToken()
-          if (this.left) return
-        }
-        await this.room.connect(opts.wsUrl, token)
-      } catch (err) {
-        if (!this.left) console.error('[livekit] could not connect to the voice room:', err)
-        return
-      }
-      if (this.left) return this.room.disconnect()
-      this.status.connected = true
-      this.emit('status', this.status)
+      // (a token says whether its player is muted, too)
+      const old = Date.now() - tokenAt > (VOICE_TOKEN_SECONDS / 2) * 1000 || this.status.muted !== tokenMuted
+      await this.enter(opts.wsUrl, old ? null : opts.token)
     })
+    this.room.on(RoomEvent.Disconnected, (this.onDisconnected = reason => this.lost(opts.wsUrl, reason)))
+  }
+
+  // Into the voice room, with this token or a new one. A voice server that cannot be reached (or refuses the token) is
+  // said here and voice stays unconnected: nothing awaits this, so it never rejects.
+  async enter(wsUrl, token) {
+    try {
+      if (!token) {
+        token = await this.freshToken()
+        if (this.left) return
+      }
+      await this.room.connect(wsUrl, token)
+    } catch (err) {
+      if (!this.left) console.error('[livekit] could not connect to the voice room:', err)
+      return
+    }
+    if (this.left) return this.room.disconnect()
+    this.status.connected = true
+    this.emit('status', this.status)
+    this.tellMuted()
+  }
+
+  // The player is told of a mute, and of its end, while they are in the voice room, or when they come in. By a line in
+  // their own chat: a toast is gone after a second, and the loading screen covers it
+  tellMuted() {
+    const { connected, muted } = this.status
+    if (!connected || muted === this.mutedTold) return
+    this.mutedTold = muted
+    this.world.chat.add({ kind: 'system', from: null, fromId: null, body: muted ? MUTED : UNMUTED }, false)
+  }
+
+  // The connection to the voice room is lost, and the SDK has given up on making it again. Its token may have ended
+  // meanwhile (with a mute, where the voice server is set to end earlier tokens), so it is made once more, with a new
+  // one. Not when the voice server says why it ended: the same player came in from another page, or was removed.
+  // (STATE_MISMATCH is the SDK's own: it found the connection dead.)
+  lost(wsUrl, reason) {
+    if (this.left || !this.status.connected) return
+    this.endAll()
+    this.world.entities.player?.setSpeaking(false)
+    // the metadata that named the screen of a share ended, too
+    this.screenTargetAsked = null
+    this.screenTargetWanted = null
+    this.micWanted = false
+    if (reason === undefined || reason === DisconnectReason.STATE_MISMATCH) this.enter(wsUrl)
   }
 
   // A new token from the world's server, in place of the one of the join, which lets nobody in after a while
@@ -185,6 +235,7 @@ export class ClientLiveKit extends System {
   // not stop a delivery that is already under way (an emitter calls the listeners it had when the event began), so
   // every handler also looks at `left` itself.
   stopListening() {
+    this.room.off(RoomEvent.Disconnected, this.onDisconnected)
     this.room.off(RoomEvent.TrackMuted, this.onTrackMuted)
     this.room.off(RoomEvent.TrackUnmuted, this.onTrackUnmuted)
     this.room.off(RoomEvent.LocalTrackPublished, this.onLocalTrackPublished)
@@ -211,8 +262,28 @@ export class ClientLiveKit extends System {
     this.emit('muted', { playerId, muted })
     if (playerId === this.world.network.id) {
       this.status.muted = muted
+      if (muted) this.unpublish()
       this.emit('status', this.status)
+      this.tellMuted()
     }
+  }
+
+  // why this client can publish nothing now, or null
+  refusal() {
+    if (this.status.muted) return MUTED
+    return this.room.localParticipant.permissions?.canPublish === false ? NOT_YET : null
+  }
+
+  // Nothing of this client stays in the room when it is muted, and what it captures is let go of. The voice server
+  // ends its tracks as well (ServerLiveKit.setMuted), but one that is still being published then would stay here as
+  // if it were heard: that one is ended when it comes (onLocalTrackPublished), unless it was asked for again since.
+  unpublish() {
+    this.micWanted = false
+    this.screenTargetWanted = null
+    const local = this.room?.localParticipant
+    if (!local) return
+    const tracks = [...local.trackPublications.values()].map(publication => publication.track).filter(Boolean)
+    if (tracks.length) this.ask(() => local.unpublishTracks(tracks), 'mute')
   }
 
   isMuted(playerId) {
@@ -247,6 +318,9 @@ export class ClientLiveKit extends System {
     if (this.left) return
     value = isBoolean(value) ? value : !this.room.localParticipant.isMicrophoneEnabled
     if (this.status.mic === value) return
+    const refusal = value && this.refusal()
+    if (refusal) return this.world.emit('toast', refusal)
+    this.micWanted = value
     // a refused microphone (no permission, no device) is said in the console and leaves the status as it is
     this.ask(() => this.room.localParticipant.setMicrophoneEnabled(value), 'microphone')
   }
@@ -266,6 +340,13 @@ export class ClientLiveKit extends System {
   setScreenShareTarget(targetId = null) {
     if (!this.room) return console.error('[livekit] setScreenShareTarget failed (not connected)')
     if (this.left) return
+    const refusal = targetId !== null && this.refusal()
+    if (refusal) {
+      const now = performance.now()
+      if (now - this.shareRefusedAt < TELL_AGAIN_MS) return
+      this.shareRefusedAt = now
+      return this.world.emit('toast', refusal)
+    }
     this.screenTargetWanted = targetId
     // Nothing to do when the screen asked for last is this one and a share is published exactly when one is named.
     // Not decided by the status: that follows the published share and the metadata the voice server has confirmed,
@@ -315,6 +396,9 @@ export class ClientLiveKit extends System {
     const track = publication.track
     const playerId = this.world.network.id
     if (publication.source === 'microphone') {
+      // Nobody asks for it any more: a mute came while it was being turned on, or the room was joined again with a
+      // microphone that is off (the SDK publishes that one again, too)
+      if (!this.micWanted) return this.ask(() => this.room.localParticipant.unpublishTrack(track), 'microphone')
       this.status.mic = true
       this.emit('status', this.status)
     }

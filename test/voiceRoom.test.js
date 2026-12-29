@@ -2,7 +2,7 @@ import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { EventEmitter } from 'node:events'
 // the installed SDK's own event names (it loads without a browser): a handler wired under another name fails here
-import { ParticipantEvent, RoomEvent } from 'livekit-client'
+import { DisconnectReason, ParticipantEvent, RoomEvent } from 'livekit-client'
 import { clientWorld, loadClient } from './lib/clientHarness.mjs'
 import { readPacket, writePacket } from '../src/core/packets.js'
 import { VOICE_TOKEN_SECONDS } from '../src/core/extras/voiceToken.js'
@@ -48,6 +48,9 @@ class FakeRoom extends EventEmitter {
     this.disconnects = 0
     // what this client asked the room for, in order; `answer` gives setMetadata's outcome
     const local = Object.assign(new EventEmitter(), { identity: 'me', metadata: undefined, asked: [] })
+    local.trackPublications = new Map()
+    local.unpublishTrack = track => (local.asked.push(['unpublish', track]), Promise.resolve())
+    local.unpublishTracks = tracks => (local.asked.push(['unpublish', ...tracks]), Promise.resolve())
     local.setMetadata = metadata => {
       local.asked.push(['metadata', metadata])
       return local.answer?.() ?? Promise.resolve()
@@ -90,6 +93,7 @@ function client() {
     }
   }
   const deps = {
+    DisconnectReason,
     ParticipantEvent,
     Room,
     RoomEvent,
@@ -450,6 +454,297 @@ test("voice room: a mute hides the player's screen share too, and lifting it sho
   room.emit(RoomEvent.TrackUnsubscribed, wall, {}, c.participant('p2', 'wall'))
   c.livekit.setMuted('p2', false)
   assert.deepEqual(c.shown(), [['p1', 'stage']])
+})
+
+// this client in the voice room, with what its player is told
+async function inRoom(joined) {
+  const c = client()
+  c.player('me')
+  c.player('p1')
+  c.told = [] // the notices of a second
+  c.world.on('toast', text => c.told.push(text))
+  c.lines = [] // the lines in their own chat
+  c.world.chat = {
+    add: ({ body, ...rest }, broadcast) => {
+      assert.deepEqual([rest, broadcast], [{ kind: 'system', from: null, fromId: null }, false])
+      c.lines.push(body)
+    },
+  }
+  c.room = await c.join(joined)
+  c.enter = async () => {
+    const joining = c.world.audio.go()
+    await null
+    c.room.connected()
+    await joining
+  }
+  return c
+}
+
+test('voice room: a muted client publishes nothing: what it has in the room ends, and nothing new is asked for', async t => {
+  t.mock.timers.enable({ apis: ['Date'] })
+  const clock = t.mock.method(performance, 'now', () => 0)
+  const c = await inRoom()
+  await c.enter()
+  const { told, lines, room } = c
+  const local = room.localParticipant
+  const published = (source, track) => {
+    local.trackPublications.set(source, { source, track })
+    room.emit(RoomEvent.LocalTrackPublished, { source, track }, local)
+  }
+  const [mic, screen] = [c.micTrack(), c.screenTrack()]
+  c.livekit.setMicrophoneEnabled(true)
+  c.livekit.setScreenShareTarget('stage')
+  local.metadata = shareTo('stage')
+  local.asked.length = 0
+  published('microphone', mic)
+  published('screen_share', screen)
+  assert.deepEqual([c.livekit.status.mic, c.livekit.status.screenshare], [true, 'stage'])
+  c.livekit.setMuted('p1', true)
+  assert.deepEqual([local.asked, lines], [[], []], "somebody else's mute is not this client's")
+
+  c.livekit.setMuted('me', true)
+  assert.equal(c.livekit.status.muted, true)
+  assert.deepEqual(local.asked.splice(0), [['unpublish', mic, screen]])
+  assert.deepEqual(lines.splice(0), ['You are muted. Nobody can hear you or see a screen you share.'])
+  local.trackPublications.clear()
+  room.emit(RoomEvent.LocalTrackUnpublished, { source: 'microphone', track: mic }, local)
+  room.emit(RoomEvent.LocalTrackUnpublished, { source: 'screen_share', track: screen }, local)
+  assert.deepEqual([c.livekit.status.mic, c.livekit.status.screenshare], [false, null])
+
+  // the button and a script's prompt: nothing is captured, and the player is told why
+  c.livekit.setMicrophoneEnabled()
+  c.livekit.setMicrophoneEnabled(true)
+  c.livekit.setScreenShareTarget('stage')
+  assert.deepEqual(local.asked, [])
+  assert.deepEqual(told.splice(0), Array(3).fill('You are muted. Nobody can hear you or see a screen you share.'))
+  // (a script may ask for a share all the time)
+  clock.mock.mockImplementation(() => 4999)
+  c.livekit.setScreenShareTarget('stage')
+  assert.deepEqual(told, [])
+  clock.mock.mockImplementation(() => 5000)
+  c.livekit.setScreenShareTarget('stage')
+  assert.equal(told.splice(0).length, 1)
+  // turning off is not refused
+  c.livekit.setMicrophoneEnabled(false)
+  c.livekit.setScreenShareTarget(null)
+  assert.deepEqual(local.asked.splice(0).at(-1), ['screen', false])
+
+  // one that was on its way when the mute came
+  const late = c.micTrack()
+  published('microphone', late)
+  assert.deepEqual(local.asked.splice(0), [['unpublish', late]])
+  assert.equal(c.livekit.status.mic, false)
+  local.trackPublications.clear()
+  room.emit(RoomEvent.LocalTrackUnpublished, { source: 'microphone', track: late }, local)
+
+  c.livekit.setMuted('me', false)
+  assert.deepEqual(lines.splice(0), ['You are no longer muted. Turn your microphone on to speak.'])
+  assert.deepEqual(told, [])
+  assert.deepEqual(local.asked, [], 'the player turns the microphone on')
+  c.livekit.setMicrophoneEnabled()
+  c.livekit.setScreenShareTarget('stage')
+  assert.deepEqual(
+    local.asked.filter(([what]) => what !== 'metadata'),
+    [
+      ['mic', true],
+      ['screen', true],
+    ]
+  )
+})
+
+test('voice room: a capture that a mute found under way is not published after the mute, unless asked for again', async () => {
+  const c = await inRoom()
+  await c.enter()
+  const local = c.room.localParticipant
+  const asked = () => local.asked.splice(0).filter(([what]) => what !== 'metadata')
+  const [mic, screen] = [c.micTrack(), c.screenTrack()]
+  const published = (source, track) => c.room.emit(RoomEvent.LocalTrackPublished, { source, track }, local)
+  const muteAndLift = () => {
+    c.livekit.setMuted('me', true)
+    c.livekit.setMuted('me', false)
+  }
+  // (the permission dialog and the picker are open meanwhile)
+  c.livekit.setMicrophoneEnabled(true)
+  c.livekit.setScreenShareTarget('stage')
+  local.metadata = shareTo('stage')
+  asked()
+  muteAndLift()
+  published('microphone', mic)
+  assert.equal(c.livekit.status.mic, false)
+  published('screen_share', screen)
+  assert.deepEqual(asked(), [
+    ['unpublish', mic],
+    ['screen', false],
+  ])
+  c.room.emit(RoomEvent.LocalTrackUnpublished, { source: 'screen_share', track: screen }, local)
+
+  c.livekit.setMicrophoneEnabled(true)
+  c.livekit.setScreenShareTarget('stage')
+  muteAndLift()
+  c.livekit.setMicrophoneEnabled(true)
+  c.livekit.setScreenShareTarget('stage')
+  asked()
+  published('microphone', mic)
+  published('screen_share', screen)
+  assert.deepEqual(asked(), [])
+  assert.deepEqual([c.livekit.status.mic, c.livekit.status.screenshare], [true, 'stage'])
+})
+
+test('voice room: a microphone that is off stays off when the SDK joins the room again and publishes it', async () => {
+  const c = await inRoom()
+  await c.enter()
+  const local = c.room.localParticipant
+  const mic = { source: 'microphone', isLocal: true, track: c.micTrack() }
+  c.livekit.setMicrophoneEnabled(true)
+  c.room.emit(RoomEvent.LocalTrackPublished, mic, local)
+  c.room.emit(RoomEvent.LocalTrackPublished, mic, local)
+  assert.equal(c.livekit.status.mic, true, 'one that is on stays on')
+  c.livekit.setMicrophoneEnabled(false)
+  c.room.emit(RoomEvent.TrackMuted, mic, local)
+  local.asked.length = 0
+  c.room.emit(RoomEvent.LocalTrackPublished, mic, local)
+  assert.equal(c.livekit.status.mic, false)
+  assert.deepEqual(local.asked, [['unpublish', mic.track]])
+})
+
+test('voice room: a player hears of their mute in the voice room: when they come in, or it comes', async () => {
+  const c = await inRoom({ muted: ['me'] })
+  assert.deepEqual(c.lines, [], 'not in the room yet')
+  c.livekit.setMuted('me', false)
+  c.livekit.setMuted('me', true)
+  assert.deepEqual(c.lines, [])
+  await c.enter()
+  assert.deepEqual(c.lines, ['You are muted. Nobody can hear you or see a screen you share.'])
+  // voice is lost, and the mute is lifted before it is back
+  const { room } = c
+  c.world.network.send = () => {}
+  room.emit(RoomEvent.Disconnected, undefined)
+  c.livekit.setMuted('me', false)
+  assert.equal(c.lines.length, 1)
+  c.livekit.onToken('newer')
+  await new Promise(setImmediate)
+  room.connected()
+  await new Promise(setImmediate)
+  assert.deepEqual(c.lines.slice(1), ['You are no longer muted. Turn your microphone on to speak.'])
+  const free = await inRoom()
+  await free.enter()
+  assert.deepEqual(free.lines, [])
+})
+
+test('voice room: a connection that is lost for good is made once more, with a new token', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const errors = t.mock.method(console, 'error', () => {})
+  const c = await inRoom()
+  const { room, livekit } = c
+  const local = room.localParticipant
+  let asked = 0
+  c.world.network.send = name => (assert.equal(name, 'requestVoiceToken'), asked++)
+  // (the SDK says it of a connection that was never made, too)
+  room.emit(RoomEvent.Disconnected, undefined)
+  await c.enter()
+  assert.deepEqual([asked, room.connects.length], [0, 1])
+  const share = async () => {
+    livekit.setMicrophoneEnabled(true)
+    room.emit(RoomEvent.LocalTrackPublished, { source: 'microphone', track: c.micTrack() }, local)
+    livekit.setScreenShareTarget('stage')
+    local.metadata = shareTo('stage')
+    room.emit(RoomEvent.LocalTrackPublished, { source: 'screen_share', track: c.screenTrack() }, local)
+    assert.deepEqual([livekit.status.mic, livekit.status.screenshare], [true, 'stage'])
+  }
+  await share()
+  // others are heard and seen, and this player speaks: the SDK need not say that it ended
+  room.emit(RoomEvent.TrackSubscribed, c.micTrack(), {}, c.participant('p1', 'wall'))
+  room.emit(RoomEvent.TrackSubscribed, c.screenTrack(), {}, c.participant('p1', 'wall'))
+  local.emit(ParticipantEvent.IsSpeakingChanged, true)
+  assert.deepEqual([livekit.voices.size, c.shown().length], [1, 2])
+  room.emit(RoomEvent.Disconnected, undefined)
+  assert.equal(livekit.voices.size, 0)
+  assert.deepEqual(c.players.get('me').speaking.splice(0), [true, false])
+  const { connected, mic, screenshare } = livekit.status
+  assert.deepEqual([connected, mic, screenshare], [false, false, null])
+  assert.deepEqual(c.shown(), [])
+  assert.deepEqual([asked, room.connects.length], [1, 1])
+  livekit.onToken('newer')
+  await null
+  await null
+  assert.deepEqual(room.connects[1], ['wss://voice.example', 'newer'])
+  room.connected()
+  await new Promise(setImmediate)
+  assert.equal(livekit.status.connected, true)
+  // the screen is named again, for the room does not know it any more
+  local.asked.length = 0
+  await share()
+  assert.deepEqual(local.asked, [
+    ['mic', true],
+    ['metadata', shareTo('stage')],
+    ['screen', true],
+  ])
+
+  // no token comes: said, and not tried for ever
+  room.emit(RoomEvent.Disconnected, DisconnectReason.STATE_MISMATCH)
+  room.emit(RoomEvent.Disconnected, DisconnectReason.STATE_MISMATCH)
+  t.mock.timers.tick(60_000)
+  await new Promise(setImmediate)
+  assert.deepEqual([asked, room.connects.length], [2, 2])
+  const said = errors.mock.calls.filter(call => String(call.arguments[0]).startsWith('[livekit]'))
+  assert.equal(said.length, 1)
+  assert.equal(livekit.status.connected, false)
+})
+
+test('voice room: ended by the voice server for a reason, or by leaving the world: it is not joined again', async () => {
+  const sent = []
+  const { DUPLICATE_IDENTITY, PARTICIPANT_REMOVED, ROOM_DELETED, SERVER_SHUTDOWN } = DisconnectReason
+  for (const reason of [DUPLICATE_IDENTITY, PARTICIPANT_REMOVED, ROOM_DELETED, SERVER_SHUTDOWN]) {
+    const c = await inRoom()
+    await c.enter()
+    c.world.network.send = name => sent.push(name)
+    c.room.emit(RoomEvent.Disconnected, reason)
+    assert.equal(c.livekit.status.connected, false)
+  }
+  const c = await inRoom()
+  await c.enter()
+  c.world.network.send = name => sent.push(name)
+  const { onDisconnected } = c.livekit
+  c.world.emit('kick', 'moderation')
+  c.room.emit(RoomEvent.Disconnected, undefined)
+  onDisconnected(undefined)
+  assert.deepEqual(sent, [])
+})
+
+test('voice room: unmuted, before the voice server has given the right back: the player is told, nothing is captured', async () => {
+  const c = await inRoom()
+  await c.enter()
+  const local = c.room.localParticipant
+  local.permissions = { canPublish: false }
+  c.livekit.setMicrophoneEnabled()
+  c.livekit.setScreenShareTarget('stage')
+  assert.deepEqual(local.asked, [])
+  const text = 'You are no longer muted, but the voice server does not know yet. Try again in a moment.'
+  assert.deepEqual(c.told, [text, text])
+  local.permissions = { canPublish: true }
+  c.livekit.setMicrophoneEnabled()
+  assert.deepEqual(local.asked, [['mic', true]])
+})
+
+test('voice room: a mute that changed since the join: a new token is asked for before the room is joined', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  for (const [muted, changes, asks] of [
+    [[], [], 0],
+    [['me'], [], 0],
+    [[], [true], 1],
+    [['me'], [false], 1],
+    [[], [true, false], 0],
+  ]) {
+    const c = client()
+    c.player('me')
+    let asked = 0
+    c.world.network.send = () => asked++
+    const room = await c.join({ muted })
+    for (const value of changes) c.livekit.setMuted('me', value)
+    c.world.audio.go()
+    await null
+    assert.deepEqual([asked, room.connects.length], [asks, 1 - asks], JSON.stringify([muted, changes]))
+  }
 })
 
 test('voice room: a share without a readable target is not shown; the target may arrive or change later', async () => {
@@ -824,6 +1119,7 @@ test("voice room: this client's microphone status and speaking follow the room",
   const room = await c.join()
   const local = room.localParticipant
   const mic = () => c.livekit.status.mic
+  c.livekit.setMicrophoneEnabled(true)
   room.emit(RoomEvent.LocalTrackPublished, { source: 'microphone', track: c.micTrack() }, local)
   assert.equal(mic(), true)
   room.emit(RoomEvent.TrackMuted, { isLocal: true, source: 'microphone' }, local)
@@ -889,9 +1185,9 @@ function server(env = { LIVEKIT_WS_URL: 'wss://voice.example', LIVEKIT_API_KEY: 
     TrackSource: { MICROPHONE: 'mic', SCREEN_SHARE: 'screen', SCREEN_SHARE_AUDIO: 'screen-audio', CAMERA: 'camera' },
     process: { env },
     uuid: () => 'room-1',
-    // (what becomes of who leaves: voiceLeave.test.js and voiceRemovals.test.js)
+    // (what becomes of who leaves: voiceLeave.test.js and voiceRemovals.test.js; of a mute: voiceMute.test.js)
     RoomServiceClient: class {},
-    createVoiceKeeper: () => ({ settled: async () => {} }),
+    createVoiceKeeper: () => ({ settled: async () => {}, permit() {} }),
     VOICE_TOKEN_SECONDS,
   })
   const sent = []

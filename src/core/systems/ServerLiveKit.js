@@ -51,6 +51,10 @@ export class ServerLiveKit extends System {
       service,
       isHere: id => !!this.world.entities.getPlayer(id),
       isJoining: id => this.world.network.connecting.has(id),
+      permission: id => {
+        const { canUpdateOwnMetadata, ...rights } = this.rightsOf(id)
+        return { ...rights, canUpdateMetadata: canUpdateOwnMetadata }
+      },
     })
   }
 
@@ -66,24 +70,26 @@ export class ServerLiveKit extends System {
     return data
   }
 
-  // A token that lets the player into the voice room, for as long as VOICE_TOKEN_SECONDS
-  createToken(playerId) {
-    const at = new AccessToken(this.apiKey, this.apiSecret, {
-      identity: playerId,
-      ttl: VOICE_TOKEN_SECONDS,
-    })
-    const videoGrant = {
-      room: this.roomId,
-      roomJoin: true,
+  // what a player may do in the voice room: in their token, and told to the voice server when it changes (setMuted)
+  rightsOf(playerId) {
+    return {
       canSubscribe: true,
-      canPublish: true,
+      canPublish: !this.muted.has(playerId),
       // a microphone and a screen: nothing publishes or plays a screen's audio, a camera or data messages
       canPublishSources: [TrackSource.MICROPHONE, TrackSource.SCREEN_SHARE],
       canPublishData: false,
       // a share names its screen in its participant's metadata (ClientLiveKit.setScreenShareTarget)
       canUpdateOwnMetadata: true,
     }
-    at.addGrant(videoGrant)
+  }
+
+  // A token that lets the player into the voice room, for as long as VOICE_TOKEN_SECONDS
+  createToken(playerId) {
+    const at = new AccessToken(this.apiKey, this.apiSecret, {
+      identity: playerId,
+      ttl: VOICE_TOKEN_SECONDS,
+    })
+    at.addGrant({ room: this.roomId, roomJoin: true, ...this.rightsOf(playerId) })
     return at.toJwt()
   }
 
@@ -97,9 +103,10 @@ export class ServerLiveKit extends System {
     this.keeper?.stop()
   }
 
-  // A mute is carried out by the clients that listen: each stops playing that player's voice and showing their
-  // screen share (ClientLiveKit.setMuted). The muted player's own client still sends its microphone to the voice
-  // server; no client that follows this plays it. The caller has checked who mutes whom (ServerNetwork.onMute).
+  // A mute is carried out twice. The voice server takes nothing from the player any more: what they publish ends there
+  // (`permit`), and a token they get while muted allows no more. And every client stops playing that player's voice and
+  // showing their screen share (ClientLiveKit.setMuted), at once and also when the voice server cannot be reached.
+  // Lifted, the player publishes anew. The caller has checked who mutes whom (ServerNetwork.onMute).
   // The list holds at most MUTED_MAX ids: at the limit the longest-muted player who is not here is unmuted, said to
   // everyone so that clients agree, and with nobody absent the new mute is not made.
   // -> whether the list now says what was asked
@@ -108,6 +115,7 @@ export class ServerLiveKit extends System {
     if (!muted) {
       this.muted.delete(playerId)
       this.world.network.send('mute', { playerId, muted: false })
+      this.keeper?.permit(playerId)
       return true
     }
     if (this.muted.size >= MUTED_MAX) {
@@ -124,6 +132,7 @@ export class ServerLiveKit extends System {
     }
     this.muted.add(playerId)
     this.world.network.send('mute', { playerId, muted: true })
+    this.keeper?.permit(playerId)
     return true
   }
 

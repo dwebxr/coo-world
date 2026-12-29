@@ -90,7 +90,7 @@ function createTouchFacade(info) {
   return { facade, detach }
 }
 
-// the action hints a control shows in the HUD (CoreUI Actions): host objects built from the given list, reading
+// the action hints a control shows in the HUD (CoreUIActions.js): host objects built from the given list, reading
 // each property once and keeping only strings (a script's objects, getters or forged React elements never reach
 // the renderer, and nothing is written back onto them)
 export const ACTIONS_LIMIT = 64

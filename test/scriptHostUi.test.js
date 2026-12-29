@@ -12,7 +12,8 @@ import { copyFields, fieldValues, FIELD_LIMIT } from '../src/core/extras/appFiel
 let ui
 before(async () => {
   ui = await bundleClient(`
-    export { Actions, Message } from './src/client/components/CoreUI'
+    export { Actions } from './src/client/components/CoreUIActions'
+    export { Message } from './src/client/components/CoreUIMessages'
     export { AppFields } from './src/client/components/SidebarAppFields'
     export * as Fields from './src/client/components/Fields'
     export { HintProvider } from './src/client/components/Hint'

@@ -6,7 +6,7 @@ import { briefError } from '../src/core/extras/logOnce.js'
 
 let ui
 before(async () => {
-  ui = await bundleClient(`export { LoadingOverlay } from './src/client/components/CoreUI'`)
+  ui = await bundleClient(`export { LoadingOverlay } from './src/client/components/CoreUIOverlays'`)
 })
 
 const Settings = loadClient('core/systems/Settings.js', 'Settings')

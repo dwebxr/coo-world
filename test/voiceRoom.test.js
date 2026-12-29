@@ -891,7 +891,7 @@ function server(env = { LIVEKIT_WS_URL: 'wss://voice.example', LIVEKIT_API_KEY: 
     uuid: () => 'room-1',
     // (what becomes of who leaves: voiceLeave.test.js and voiceRemovals.test.js)
     RoomServiceClient: class {},
-    createVoiceRemovals: () => ({ settled: async () => {} }),
+    createVoiceKeeper: () => ({ settled: async () => {} }),
     VOICE_TOKEN_SECONDS,
   })
   const sent = []

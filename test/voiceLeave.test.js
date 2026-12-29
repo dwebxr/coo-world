@@ -187,7 +187,7 @@ test('the voice room is for who is in the world, or on the way into it', async t
   network.connecting.add('joining')
   livekit.leave('somebody')
   await until(() => !server.inRoom.has('gone'))
-  await livekit.removals.settled('gone')
+  await livekit.keeper.settled('gone')
   assert.deepEqual([...server.inRoom], ['here', 'joining'])
 })
 
@@ -199,7 +199,7 @@ test('taking players out of the voice room writes nothing to the log, on a serve
   t.after(() => delete globalThis.document)
   for (const id of ['p1', 'p2']) {
     livekit.leave(id)
-    await livekit.removals.settled(id)
+    await livekit.keeper.settled(id)
   }
   assert.deepEqual(server.removed(), ['p1', 'p2'])
   assert.equal(errors.mock.callCount(), 0)

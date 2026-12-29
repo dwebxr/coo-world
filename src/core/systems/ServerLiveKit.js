@@ -3,7 +3,7 @@ import { AccessToken, RoomServiceClient, TrackSource } from 'livekit-server-sdk'
 import { System } from './System'
 import { uuid } from '../utils'
 import { VOICE_TOKEN_SECONDS } from '../extras/voiceToken'
-import { createVoiceRemovals } from '../../server/voiceRemovals'
+import { createVoiceKeeper } from '../../server/voiceKeeper'
 
 const levels = ['disabled', 'spatial', 'global']
 // how many muted user ids are kept (they travel in every join snapshot)
@@ -33,10 +33,10 @@ export class ServerLiveKit extends System {
     // mute; not stored, so a restart does
     this.muted = new Set()
     // who left the world, and leaves the voice room with it (leave)
-    this.removals = this.enabled ? this.createRemovals() : null
+    this.keeper = this.enabled ? this.createKeeper() : null
   }
 
-  createRemovals() {
+  createKeeper() {
     const service = new RoomServiceClient(this.wsUrl, this.apiKey, this.apiSecret, {
       requestTimeout: REQUEST_TIMEOUT,
       failover: false,
@@ -46,7 +46,7 @@ export class ServerLiveKit extends System {
     const admin = new AccessToken(this.apiKey, this.apiSecret, { ttl: '10m' })
     admin.addGrant({ roomAdmin: true, room: this.roomId })
     service.authHeader = async () => ({ Authorization: `Bearer ${await admin.toJwt()}` })
-    return createVoiceRemovals({
+    return createVoiceKeeper({
       room: this.roomId,
       service,
       isHere: id => !!this.world.entities.getPlayer(id),
@@ -57,7 +57,7 @@ export class ServerLiveKit extends System {
   async serialize(playerId) {
     if (!this.enabled) return null
     // a player who comes back at once: the removal of who they were must not reach the room after them
-    await this.removals.settled(playerId)
+    await this.keeper.settled(playerId)
     const data = {}
     data.wsUrl = this.wsUrl
     data.levels = this.levels
@@ -88,13 +88,13 @@ export class ServerLiveKit extends System {
   }
 
   // The player is out of the world (kicked, or their connection is gone): out of the voice room too, whatever their
-  // client does. Waits for nothing (voiceRemovals.js).
+  // client does. Waits for nothing (voiceKeeper.js).
   leave(playerId) {
-    this.removals?.leave(playerId)
+    this.keeper?.leave(playerId)
   }
 
   destroy() {
-    this.removals?.stop()
+    this.keeper?.stop()
   }
 
   // A mute is carried out by the clients that listen: each stops playing that player's voice and showing their

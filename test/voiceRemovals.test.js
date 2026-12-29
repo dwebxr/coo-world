@@ -1,7 +1,7 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { RoomServiceClient } from 'livekit-server-sdk'
-import { createVoiceRemovals } from '../src/server/voiceRemovals.js'
+import { createVoiceKeeper } from '../src/server/voiceKeeper.js'
 import { KEY, SECRET, until, voiceServer } from './lib/voiceServer.mjs'
 
 // the removals over that server, with a timer of the test's own
@@ -25,7 +25,7 @@ async function setUp(t, { timeout = 3 } = {}) {
     }
   }
   const done = () => until(() => begun === 0, 'the end of the removals')
-  const removals = createVoiceRemovals({
+  const removals = createVoiceKeeper({
     room: 'room',
     service,
     isHere: id => here.has(id),
@@ -275,7 +275,7 @@ test('voice removals: the line says what went wrong: no answer in time, nobody t
   removals.leave('p1')
   await done()
   assert.match(lines[0], /timeout/)
-  const gone = createVoiceRemovals({
+  const gone = createVoiceKeeper({
     room: 'room',
     service: new RoomServiceClient('ws://127.0.0.1:1', KEY, SECRET, { requestTimeout: 3, failover: false }),
     log: line => lines.push(line),

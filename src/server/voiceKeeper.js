@@ -21,7 +21,7 @@ const STANDARD = 0
 
 // room: its name. service: the SDK's RoomServiceClient, whose requests must end by themselves. isHere(id), isJoining(id):
 // whether that player is in the world, or a join of theirs is under way.
-export function createVoiceRemovals({
+export function createVoiceKeeper({
   room,
   service,
   isHere,

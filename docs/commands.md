@@ -18,8 +18,11 @@ If your .env doesn't have an ADMIN_CODE set:
 A player who outranks another (an admin over builders and visitors, a builder over visitors) can mute or kick them
 from the players pane. In a world where everyone is an admin (no admin code), nobody outranks anybody, so nobody can.
 
-- **Mute.** Every client stops playing that player's voice and showing their screen share. It holds across their
-  reconnects until it is lifted or the server restarts.
+- **Mute.** The voice server ends that player's voice and screen share and takes nothing more from them, and every client
+  stops playing and showing them. The player is told, and their microphone button in the voice room is red. The mute
+  holds across their reconnects until it is lifted or the server restarts. Once it is lifted, the player turns the
+  microphone on again (and starts a share anew). If the voice server cannot be reached the clients follow the mute all
+  the same, and the server asks it again later.
 - **Kick.** The player is disconnected, leaves the voice room, and their user is kept out for `KICK_MINUTES` (10 by
   default; `0`: only disconnected). This is a delay, not a ban: a player who clears their browser's storage comes
   back as a new user. With `KICK_BY_ADDRESS=true`, after an admin's kick new users from that player's network address

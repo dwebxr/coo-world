@@ -321,7 +321,8 @@ Prompts the player to share their screen, and then casts it to all video nodes t
 
 The `screenId` is a string of at most 128 characters. Which player may share to which screen is not enforced by the
 server: the script decides who is offered the prompt, but a modified client can share to any `screenId` in the world.
-A moderator's mute hides a player's share on every client, and a kick ends it.
+A moderator's mute ends a player's share, and so does a kick. While a player is muted no share is started: they are told
+that they are muted instead of being asked for a screen.
 
 ### `.setVoiceLevel(level)`
 
@@ -333,8 +334,8 @@ Calling `player.setVoiceLevel(null)` removes the current apps override and rever
 
 **NOTE:** Changes stack with priority, so if two apps have set a voice level, the higher priority level takes precendence. Global is the highest priority.
 
-A voice level, like a moderator's mute, is carried out by the clients that listen: each plays a voice at that level or
-not at all. A player whose level is `disabled`, or who is muted, still sends their microphone to the voice server
-while it is on; no client that follows the level plays it.
+A voice level is carried out by the clients that listen: each plays a voice at that level or not at all. A player whose
+level is `disabled` still sends their microphone to the voice server while it is on; no client that follows the level
+plays it. (A moderator's mute is another thing: the voice server takes nothing from a muted player.)
 
 Must be called on the server for security reasons.

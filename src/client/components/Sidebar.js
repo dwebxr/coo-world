@@ -110,7 +110,7 @@ export function Sidebar({ world, ui }) {
             )}
             {livekit.available && livekit.connected && (
               <Btn
-                muted={livekit.mic && (livekit.level === 'disabled' || livekit.muted)}
+                muted={livekit.muted || (livekit.mic && livekit.level === 'disabled')}
                 onClick={() => {
                   world.livekit.setMicrophoneEnabled()
                 }}

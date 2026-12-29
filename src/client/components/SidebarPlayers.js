@@ -16,7 +16,7 @@ function getPlayers(world) {
   world.entities.players.forEach(player => {
     players.push(player)
   })
-  players = sortBy(players, player => player.enteredAt)
+  players = sortBy(players, player => player.data.enteredAt)
   return players
 }
 

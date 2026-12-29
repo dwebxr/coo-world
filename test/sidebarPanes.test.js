@@ -674,7 +674,7 @@ test('players: Tip is there for who takes tips from a verified wallet, and opens
   await enter(tips()[0])
   assert.equal(paneLines(view).at(-1), 'Send this player a tip from your wallet.')
   await leave(tips()[0])
-  assert.deepEqual(byClass(view.box, 'hint'), [])
+  assert.equal(byClass(view.box, 'hint').length, 0)
   assert.equal(paneLines(view).at(-1), 'Cat (hand-coins)')
   const opened = () => tips().map(tip => tip.attributes['aria-expanded'])
   assert.deepEqual(opened(), ['false', 'false'])

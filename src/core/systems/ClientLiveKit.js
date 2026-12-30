@@ -54,6 +54,8 @@ export class ClientLiveKit extends System {
     this.screenTargetWanted = null
     // whether the microphone is asked for, as asked last: the same for a capture that takes long (a permission dialog)
     this.micWanted = false
+    // whether the voice server took this client out of the room while it was in it, or on its way in (enter, lost)
+    this.removed = false
     // whether the player was last told that they are muted
     this.mutedTold = false
     // when the player was last told why a share they were asked for is not started (setScreenShareTarget)
@@ -166,12 +168,15 @@ export class ClientLiveKit extends System {
       const old = Date.now() - tokenAt > (VOICE_TOKEN_SECONDS / 2) * 1000 || this.status.muted !== tokenMuted
       await this.enter(opts.wsUrl, old ? null : opts.token)
     })
+    this.room.on(RoomEvent.SignalConnected, this.onSignalConnected)
     this.room.on(RoomEvent.Disconnected, (this.onDisconnected = reason => this.lost(opts.wsUrl, reason)))
   }
 
   // Into the voice room, with this token or a new one. A voice server that cannot be reached (or refuses the token) is
   // said here and voice stays unconnected: nothing awaits this, so it never rejects.
-  async enter(wsUrl, token) {
+  // One that ended because the client was removed on its way in (lost) is made `again`, once.
+  async enter(wsUrl, token, again = false) {
+    this.removed = false
     try {
       if (!token) {
         token = await this.freshToken()
@@ -179,7 +184,9 @@ export class ClientLiveKit extends System {
       }
       await this.room.connect(wsUrl, token)
     } catch (err) {
-      if (!this.left) console.error('[livekit] could not connect to the voice room:', err)
+      if (this.left) return
+      if (this.removed && !again) return this.enter(wsUrl, null, true)
+      console.error('[livekit] could not connect to the voice room:', err)
       return
     }
     if (this.left) return this.room.disconnect()
@@ -199,17 +206,28 @@ export class ClientLiveKit extends System {
 
   // The connection to the voice room is lost, and the SDK has given up on making it again. Its token may have ended
   // meanwhile (with a mute, where the voice server is set to end earlier tokens), so it is made once more, with a new
-  // one. Not when the voice server says why it ended: the same player came in from another page, or was removed.
+  // one. Not when the voice server says why it ended: the same player came in from another page, or it stops.
   // (STATE_MISMATCH is the SDK's own: it found the connection dead.)
+  // One removed from the room is made again, too. The world's server removes who left the world, by the player's id, and
+  // the voice server can be so late with it that the same player is back (voiceKeeper.js). Whoever is out of the world
+  // gets no new token.
   lost(wsUrl, reason) {
-    if (this.left || !this.status.connected) return
+    if (this.left) return
+    this.removed = reason === DisconnectReason.PARTICIPANT_REMOVED
+    // (still on the way in: `enter` sees to it when the SDK is done)
+    if (!this.status.connected) return
     this.endAll()
     this.world.entities.player?.setSpeaking(false)
     // the metadata that named the screen of a share ended, too
     this.screenTargetAsked = null
     this.screenTargetWanted = null
     this.micWanted = false
-    if (reason === undefined || reason === DisconnectReason.STATE_MISMATCH) this.enter(wsUrl)
+    if (this.removed || reason === undefined || reason === DisconnectReason.STATE_MISMATCH) this.enter(wsUrl)
+  }
+
+  // (the SDK can try several of the voice server's regions in one attempt: a new connection was not removed)
+  onSignalConnected = () => {
+    this.removed = false
   }
 
   // A new token from the world's server, in place of the one of the join, which lets nobody in after a while
@@ -235,6 +253,7 @@ export class ClientLiveKit extends System {
   // not stop a delivery that is already under way (an emitter calls the listeners it had when the event began), so
   // every handler also looks at `left` itself.
   stopListening() {
+    this.room.off(RoomEvent.SignalConnected, this.onSignalConnected)
     this.room.off(RoomEvent.Disconnected, this.onDisconnected)
     this.room.off(RoomEvent.TrackMuted, this.onTrackMuted)
     this.room.off(RoomEvent.TrackUnmuted, this.onTrackUnmuted)

@@ -38,6 +38,7 @@ import {
   runInlineScript,
   saveArtifacts,
   watchPolicy,
+  windowOpened,
 } from './lib/browser.mjs'
 
 // the client's payload check, applied here to what the server really put on the wire
@@ -2049,7 +2050,7 @@ async function probes(admin, watcher) {
     const popupPromise = context.waitForEvent('page', { timeout: 15000 })
     ok((await probeCommand('openPopup')).ok)
     const popup = await popupPromise
-    await popup.waitForLoadState('domcontentloaded')
+    await windowOpened(popup)
     const info = await popup.evaluate(() => ({ opener: window.opener, url: location.href }))
     eq(info.opener, null, 'opener')
     ok(info.url.endsWith('/status'), info.url)
@@ -2136,7 +2137,7 @@ async function probes(admin, watcher) {
     })
     eq((await questionState()).waiting, false, 'no question is left waiting')
     const popup = await popupPromise
-    await popup.waitForLoadState('domcontentloaded')
+    await windowOpened(popup)
     const info = await popup.evaluate(() => ({ opener: window.opener, url: location.href }))
     eq(info.opener, null, 'opener')
     eq(info.url, `http://${external}/status`, 'the address that was shown is the one that opened')

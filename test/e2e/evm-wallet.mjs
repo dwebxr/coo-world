@@ -9,7 +9,14 @@ import { privateKeyToAccount } from 'viem/accounts'
 import { parseSiweMessage } from 'viem/siwe'
 
 import { REPO_ROOT, TIMEOUT_SCALE, arg, createResults, ensureOut, eq, ok, sleep, waitUntil } from './lib/common.mjs'
-import { REFUSED_INLINE, launchBrowser, runInlineScript, saveArtifacts, watchPolicy } from './lib/browser.mjs'
+import {
+  REFUSED_INLINE,
+  launchBrowser,
+  runInlineScript,
+  saveArtifacts,
+  watchPolicy,
+  windowOpened,
+} from './lib/browser.mjs'
 import { startServer } from './lib/server.mjs'
 import { WireClient } from './lib/ws.mjs'
 
@@ -308,7 +315,7 @@ try {
       ok(await page.evaluate(() => document.activeElement?.classList.contains('evm-wallet-terms')), 'Tab to Terms')
     }
     const [popup] = await Promise.all([page.waitForEvent('popup'), page.keyboard.press('Enter')])
-    await popup.waitForLoadState('domcontentloaded')
+    await windowOpened(popup)
     const opened = new URL(popup.url())
     ok(opened.pathname === '/terms.html' && opened.hash === '#en', `Enter opens the terms (${popup.url()})`)
     await popup.close()

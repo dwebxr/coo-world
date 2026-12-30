@@ -57,6 +57,17 @@ export async function openWorld(
   return { page, consoleLines, pageErrors, errorLines }
 }
 
+// Waits until a window that a page opened has left about:blank and its document is there. Playwright can hand the
+// window over before that: about:blank counts as loaded, and what is asked of it is cut off by the navigation.
+export async function windowOpened(popup) {
+  const options = { waitUntil: 'domcontentloaded', timeout: 15000 * TIMEOUT_SCALE }
+  try {
+    await popup.waitForURL(url => url.href !== 'about:blank', options)
+  } catch (err) {
+    throw new Error(`the new window is at "${popup.url()}": ${err.message}`)
+  }
+}
+
 // Collects what the page's policies refuse, or (report-only) would refuse, in every document of the context: the
 // `securitypolicyviolation` events, as `{ directive, blocked, source, line, disposition }` (`enforce` or `report`).
 // A violation inside a worker fires no event in a document; the server's `[csp]` lines have those too (they are posted
